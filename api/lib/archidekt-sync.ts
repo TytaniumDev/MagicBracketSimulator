@@ -4,7 +4,13 @@
  * and upserts them into the deck store (SQLite or Firestore).
  * Sources from https://archidekt.com/commander-precons
  */
-import { fetchArchidektDeck, isArchidektRateLimit } from './ingestion/archidekt';
+import {
+  fetchArchidektDeck,
+  isArchidektRateLimit,
+  archidektRetryAfterMs,
+  parseRetryAfter,
+  ArchidektHttpError,
+} from './ingestion/archidekt';
 import { withRetry, type RetryOptions } from './retry';
 import { toDck } from './ingestion/to-dck';
 import { slugify } from './saved-decks';
@@ -17,8 +23,17 @@ const ARCHIDEKT_LIST_URL = 'https://archidekt.com/api/decks/v3/';
 const ARCHIDEKT_OWNER = 'Archidekt_Precons';
 const PAGE_SIZE = 100;
 const RATE_LIMIT_MS = 3000;
-/** Wait 15s, then 30s, when Archidekt answers a deck fetch with 429. */
-const RATE_LIMIT_RETRY: RetryOptions = { maxAttempts: 3, delayMs: 15_000, backoffMultiplier: 2 };
+/**
+ * When Archidekt answers with 429, wait 15s, then 30s, or longer if its
+ * Retry-After header asks for more (never more than a minute per wait).
+ */
+const RATE_LIMIT_RETRY: RetryOptions = {
+  maxAttempts: 3,
+  delayMs: 15_000,
+  backoffMultiplier: 2,
+  retryAfterMs: archidektRetryAfterMs,
+  maxDelayMs: 60_000,
+};
 
 interface ArchidektListDeck {
   id: number;
@@ -45,30 +60,55 @@ export interface SyncResult {
 
 /**
  * Paginate through the Archidekt v3 list endpoint to get all precons.
+ * Each page waits pageDelayMs after the last, and a page that Archidekt
+ * rate-limits is retried with backoff.
  */
-export async function fetchArchidektPreconList(): Promise<ArchidektListDeck[]> {
+export async function fetchArchidektPreconList(
+  retry: RetryOptions = RATE_LIMIT_RETRY,
+  pageDelayMs: number = RATE_LIMIT_MS,
+): Promise<ArchidektListDeck[]> {
   const allDecks: ArchidektListDeck[] = [];
   let url: string | null = `${ARCHIDEKT_LIST_URL}?ownerUsername=${ARCHIDEKT_OWNER}&ownerexact=true&pageSize=${PAGE_SIZE}`;
 
   while (url) {
-    const response = await fetch(url, {
-      headers: { 'Accept': 'application/json' },
-    });
-
-    if (!response.ok) {
-      throw new Error(`Failed to fetch Archidekt precon list: ${response.status} ${response.statusText}`);
-    }
-
-    const data: ArchidektListResponse = await response.json();
+    const pageUrl: string = url;
+    const data = await withRetry(
+      () => fetchPreconListPage(pageUrl),
+      retry,
+      'Archidekt rate limit on precon list',
+      isArchidektRateLimit,
+    );
     allDecks.push(...data.results);
-    url = data.next;
+    // Archidekt's `next` link is http://, which 301-redirects to https://.
+    // Following it as-is sends two requests per page, so go straight to https.
+    url = data.next ? toHttps(data.next) : null;
 
     if (url) {
-      await sleep(RATE_LIMIT_MS);
+      await sleep(pageDelayMs);
     }
   }
 
   return allDecks;
+}
+
+async function fetchPreconListPage(url: string): Promise<ArchidektListResponse> {
+  const response = await fetch(url, {
+    headers: { 'Accept': 'application/json' },
+  });
+
+  if (!response.ok) {
+    throw new ArchidektHttpError(
+      `Failed to fetch Archidekt precon list: ${response.status} ${response.statusText}`,
+      response.status,
+      parseRetryAfter(response.headers.get('Retry-After')),
+    );
+  }
+
+  return response.json();
+}
+
+function toHttps(url: string): string {
+  return url.replace(/^http:\/\//i, 'https://');
 }
 
 /**

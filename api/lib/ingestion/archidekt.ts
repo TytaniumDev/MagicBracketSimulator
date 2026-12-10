@@ -47,9 +47,12 @@ interface ArchidektDeckResponse {
   cards: ArchidektCard[];
 }
 
-/** A non-2xx answer from the Archidekt API, with its HTTP status. */
+/**
+ * A non-2xx answer from the Archidekt API, with its HTTP status and, when
+ * Archidekt sent a Retry-After header, how long it asked us to wait.
+ */
 export class ArchidektHttpError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly retryAfterMs?: number) {
     super(message);
     this.name = 'ArchidektHttpError';
   }
@@ -58,6 +61,24 @@ export class ArchidektHttpError extends Error {
 /** True when Archidekt asked us to slow down (HTTP 429). */
 export function isArchidektRateLimit(error: unknown): boolean {
   return error instanceof ArchidektHttpError && error.status === 429;
+}
+
+/** The wait Archidekt asked for in its Retry-After header, if any. */
+export function archidektRetryAfterMs(error: unknown): number | undefined {
+  return error instanceof ArchidektHttpError ? error.retryAfterMs : undefined;
+}
+
+/**
+ * Parse a Retry-After header (delay in seconds, or an HTTP date) into
+ * milliseconds. Returns undefined when the header is missing or unreadable.
+ */
+export function parseRetryAfter(header: string | null, now: number = Date.now()): number | undefined {
+  if (!header) return undefined;
+  const value = header.trim();
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const date = Date.parse(value);
+  if (Number.isNaN(date)) return undefined;
+  return Math.max(0, date - now);
 }
 
 export async function fetchArchidektDeck(deckId: string): Promise<ParsedDeck> {
@@ -79,6 +100,7 @@ export async function fetchArchidektDeck(deckId: string): Promise<ParsedDeck> {
     throw new ArchidektHttpError(
       `Failed to fetch Archidekt deck: ${response.status} ${response.statusText}`,
       response.status,
+      parseRetryAfter(response.headers.get('Retry-After')),
     );
   }
 

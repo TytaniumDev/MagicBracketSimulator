@@ -1,11 +1,13 @@
 /**
- * Tests for the precon release date and rate-limit retry in archidekt-sync.ts.
+ * Tests for the precon release date, precon list paging and rate-limit
+ * retry (including Retry-After) in archidekt-sync.ts.
  *
  * Run with: npx tsx lib/archidekt-sync.test.ts
  */
 
-import { preconReleaseDate, fetchPreconDeck } from './archidekt-sync';
-import { isArchidektRateLimit } from './ingestion/archidekt';
+import { preconReleaseDate, fetchPreconDeck, fetchArchidektPreconList } from './archidekt-sync';
+import { isArchidektRateLimit, parseRetryAfter, ArchidektHttpError, archidektRetryAfterMs } from './ingestion/archidekt';
+import { withRetry } from './retry';
 
 interface TestResult {
   name: string;
@@ -36,6 +38,20 @@ function assertEqual<T>(actual: T, expected: T, message: string) {
 
 test('preconReleaseDate: takes the date from Archidekt createdAt', () => {
   assertEqual(preconReleaseDate({ createdAt: '2023-04-06T12:30:00.123456Z' }), '2023-04-06', 'date');
+});
+
+test('parseRetryAfter: reads a delay in seconds', () => {
+  assertEqual(parseRetryAfter('30'), 30_000, 'ms');
+});
+
+test('parseRetryAfter: reads an HTTP date', () => {
+  const now = Date.parse('2026-12-10T07:00:00Z');
+  assertEqual(parseRetryAfter('Thu, 10 Dec 2026 07:00:45 GMT', now), 45_000, 'ms');
+});
+
+test('parseRetryAfter: ignores a missing or unreadable header', () => {
+  assertEqual(parseRetryAfter(null), undefined, 'missing');
+  assertEqual(parseRetryAfter('soon'), undefined, 'unreadable');
 });
 
 async function testAsync(name: string, fn: () => Promise<void>) {
@@ -97,6 +113,76 @@ async function runAsyncTests() {
       assertEqual(error instanceof Error, true, 'throws');
       assertEqual(isArchidektRateLimit(error), false, 'not a rate limit');
       assertEqual(stub.calls(), 1, 'fetch calls');
+    });
+
+    await testAsync('fetchArchidektPreconList: follows http next links over https', async () => {
+      const urls: string[] = [];
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = String(input);
+        urls.push(url);
+        const page2 = url.includes('page=2');
+        return Response.json({
+          count: 2,
+          next: page2 ? null : 'http://archidekt.com/api/decks/v3/?page=2',
+          results: [{ id: page2 ? 2 : 1, name: 'Deck', updatedAt: '', createdAt: '', colors: {} }],
+        });
+      }) as typeof fetch;
+      const decks = await fetchArchidektPreconList(NO_WAIT, 0);
+      assertEqual(decks.map((d) => d.id), [1, 2], 'decks');
+      assertEqual(urls[1], 'https://archidekt.com/api/decks/v3/?page=2', 'second page url');
+    });
+
+    await testAsync('fetchArchidektPreconList: retries a rate-limited page', async () => {
+      let calls = 0;
+      globalThis.fetch = (async () => {
+        calls++;
+        if (calls === 1) return new Response(null, { status: 429 });
+        return Response.json({ count: 1, next: null, results: [{ id: 1, name: 'Deck', updatedAt: '', createdAt: '', colors: {} }] });
+      }) as typeof fetch;
+      const decks = await fetchArchidektPreconList(NO_WAIT, 0);
+      assertEqual(decks.length, 1, 'decks');
+      assertEqual(calls, 2, 'fetch calls');
+    });
+
+    await testAsync('fetchArchidektPreconList: keeps the Retry-After wait on the error', async () => {
+      globalThis.fetch = (async () =>
+        new Response(null, { status: 429, headers: { 'Retry-After': '12' } })) as typeof fetch;
+      let error: unknown;
+      try {
+        await fetchArchidektPreconList({ maxAttempts: 1 }, 0);
+      } catch (err) {
+        error = err;
+      }
+      assertEqual(isArchidektRateLimit(error), true, 'rate-limit error');
+      assertEqual(archidektRetryAfterMs(error), 12_000, 'retry after');
+    });
+
+    await testAsync('withRetry: waits at least as long as Retry-After asks', async () => {
+      let calls = 0;
+      const started = Date.now();
+      await withRetry(
+        async () => {
+          calls++;
+          if (calls === 1) throw new ArchidektHttpError('slow down', 429, 50);
+          return 'ok';
+        },
+        { maxAttempts: 2, delayMs: 0, retryAfterMs: archidektRetryAfterMs },
+      );
+      assertEqual(Date.now() - started >= 45, true, 'waited for Retry-After');
+    });
+
+    await testAsync('withRetry: caps the wait at maxDelayMs', async () => {
+      let calls = 0;
+      const started = Date.now();
+      await withRetry(
+        async () => {
+          calls++;
+          if (calls === 1) throw new ArchidektHttpError('slow down', 429, 60_000);
+          return 'ok';
+        },
+        { maxAttempts: 2, delayMs: 0, retryAfterMs: archidektRetryAfterMs, maxDelayMs: 10 },
+      );
+      assertEqual(Date.now() - started < 1000, true, 'wait was capped');
     });
   } finally {
     globalThis.fetch = realFetch;
