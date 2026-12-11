@@ -1,12 +1,12 @@
 /**
- * Tests for the precon release date, precon list paging and rate-limit
- * retry (including Retry-After) in archidekt-sync.ts.
+ * Tests for the precon release date, precon list paging and the retry of
+ * rate limits (including Retry-After) and dropped connections in archidekt-sync.ts.
  *
  * Run with: npx tsx lib/archidekt-sync.test.ts
  */
 
 import { preconReleaseDate, fetchPreconDeck, fetchArchidektPreconList } from './archidekt-sync';
-import { isArchidektRateLimit, parseRetryAfter, ArchidektHttpError, archidektRetryAfterMs } from './ingestion/archidekt';
+import { isArchidektRateLimit, isArchidektConnectionError, parseRetryAfter, ArchidektHttpError, archidektRetryAfterMs } from './ingestion/archidekt';
 import { withRetry } from './retry';
 
 interface TestResult {
@@ -81,6 +81,12 @@ function stubFetch(statuses: number[]): { calls: () => number } {
 
 const NO_WAIT = { maxAttempts: 3, delayMs: 0 };
 
+/** What Node's fetch throws when the server closes the socket mid-request. */
+function droppedConnection(): TypeError {
+  const cause = Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' });
+  return new TypeError('fetch failed', { cause });
+}
+
 async function runAsyncTests() {
   const realFetch = globalThis.fetch;
   try {
@@ -100,6 +106,34 @@ async function runAsyncTests() {
       }
       assertEqual(isArchidektRateLimit(error), true, 'rate-limit error');
       assertEqual(stub.calls(), 3, 'fetch calls');
+    });
+
+    await testAsync('fetchPreconDeck: retries a dropped connection and returns the deck', async () => {
+      let calls = 0;
+      globalThis.fetch = (async () => {
+        calls++;
+        if (calls === 1) throw droppedConnection();
+        return Response.json({ name: 'Test', cards: [] });
+      }) as typeof fetch;
+      const deck = await fetchPreconDeck(1, NO_WAIT);
+      assertEqual(deck.name, 'Test', 'deck');
+      assertEqual(calls, 2, 'fetch calls');
+    });
+
+    await testAsync('fetchPreconDeck: gives up after the last dropped connection', async () => {
+      let calls = 0;
+      globalThis.fetch = (async () => {
+        calls++;
+        throw droppedConnection();
+      }) as typeof fetch;
+      let error: unknown;
+      try {
+        await fetchPreconDeck(1, NO_WAIT);
+      } catch (err) {
+        error = err;
+      }
+      assertEqual(isArchidektConnectionError(error), true, 'connection error');
+      assertEqual(calls, 3, 'fetch calls');
     });
 
     await testAsync('fetchPreconDeck: does not retry other failures', async () => {
@@ -137,6 +171,18 @@ async function runAsyncTests() {
       globalThis.fetch = (async () => {
         calls++;
         if (calls === 1) return new Response(null, { status: 429 });
+        return Response.json({ count: 1, next: null, results: [{ id: 1, name: 'Deck', updatedAt: '', createdAt: '', colors: {} }] });
+      }) as typeof fetch;
+      const decks = await fetchArchidektPreconList(NO_WAIT, 0);
+      assertEqual(decks.length, 1, 'decks');
+      assertEqual(calls, 2, 'fetch calls');
+    });
+
+    await testAsync('fetchArchidektPreconList: retries a page whose connection drops', async () => {
+      let calls = 0;
+      globalThis.fetch = (async () => {
+        calls++;
+        if (calls === 1) throw droppedConnection();
         return Response.json({ count: 1, next: null, results: [{ id: 1, name: 'Deck', updatedAt: '', createdAt: '', colors: {} }] });
       }) as typeof fetch;
       const decks = await fetchArchidektPreconList(NO_WAIT, 0);

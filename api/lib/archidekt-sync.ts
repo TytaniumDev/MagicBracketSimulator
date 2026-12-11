@@ -6,7 +6,7 @@
  */
 import {
   fetchArchidektDeck,
-  isArchidektRateLimit,
+  isArchidektTransientError,
   archidektRetryAfterMs,
   parseRetryAfter,
   ArchidektHttpError,
@@ -24,10 +24,11 @@ const ARCHIDEKT_OWNER = 'Archidekt_Precons';
 const PAGE_SIZE = 100;
 const RATE_LIMIT_MS = 3000;
 /**
- * When Archidekt answers with 429, wait 15s, then 30s, or longer if its
- * Retry-After header asks for more (never more than a minute per wait).
+ * When Archidekt answers with 429 or drops the connection, wait 15s, then 30s,
+ * or longer if its Retry-After header asks for more (never more than a minute
+ * per wait).
  */
-const RATE_LIMIT_RETRY: RetryOptions = {
+const ARCHIDEKT_RETRY: RetryOptions = {
   maxAttempts: 3,
   delayMs: 15_000,
   backoffMultiplier: 2,
@@ -61,10 +62,10 @@ export interface SyncResult {
 /**
  * Paginate through the Archidekt v3 list endpoint to get all precons.
  * Each page waits pageDelayMs after the last, and a page that Archidekt
- * rate-limits is retried with backoff.
+ * rate-limits, or whose connection drops, is retried with backoff.
  */
 export async function fetchArchidektPreconList(
-  retry: RetryOptions = RATE_LIMIT_RETRY,
+  retry: RetryOptions = ARCHIDEKT_RETRY,
   pageDelayMs: number = RATE_LIMIT_MS,
 ): Promise<ArchidektListDeck[]> {
   const allDecks: ArchidektListDeck[] = [];
@@ -75,8 +76,8 @@ export async function fetchArchidektPreconList(
     const data = await withRetry(
       () => fetchPreconListPage(pageUrl),
       retry,
-      'Archidekt rate limit on precon list',
-      isArchidektRateLimit,
+      'Archidekt rate limit or dropped connection on precon list',
+      isArchidektTransientError,
     );
     allDecks.push(...data.results);
     // Archidekt's `next` link is http://, which 301-redirects to https://.
@@ -431,13 +432,13 @@ export async function syncPrecons(): Promise<SyncResult> {
   return result;
 }
 
-/** Fetch one precon, retrying while Archidekt rate-limits the sync. */
-export function fetchPreconDeck(archidektId: number, retry: RetryOptions = RATE_LIMIT_RETRY) {
+/** Fetch one precon, retrying a rate limit or a dropped connection. */
+export function fetchPreconDeck(archidektId: number, retry: RetryOptions = ARCHIDEKT_RETRY) {
   return withRetry(
     () => fetchArchidektDeck(String(archidektId)),
     retry,
-    `Archidekt rate limit on deck ${archidektId}`,
-    isArchidektRateLimit,
+    `Archidekt rate limit or dropped connection on deck ${archidektId}`,
+    isArchidektTransientError,
   );
 }
 
