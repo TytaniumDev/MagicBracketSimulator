@@ -63,6 +63,20 @@ export function isArchidektRateLimit(error: unknown): boolean {
   return error instanceof ArchidektHttpError && error.status === 429;
 }
 
+/**
+ * True when the request never got an answer because the connection failed,
+ * e.g. Archidekt closed the socket mid-request. Node's fetch reports every
+ * such failure as a TypeError("fetch failed") with the socket error as its cause.
+ */
+export function isArchidektConnectionError(error: unknown): boolean {
+  return error instanceof TypeError && error.message === 'fetch failed';
+}
+
+/** True for failures worth retrying: a rate limit or a dropped connection. */
+export function isArchidektTransientError(error: unknown): boolean {
+  return isArchidektRateLimit(error) || isArchidektConnectionError(error);
+}
+
 /** The wait Archidekt asked for in its Retry-After header, if any. */
 export function archidektRetryAfterMs(error: unknown): number | undefined {
   return error instanceof ArchidektHttpError ? error.retryAfterMs : undefined;
