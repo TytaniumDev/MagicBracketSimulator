@@ -59,6 +59,14 @@ add_subdirectory("runner")
 # them to the application.
 include(flutter/generated_plugins.cmake)
 
+# firebase_auth's Windows plugin takes the address of a temporary
+# (firebase_auth_plugin.cpp), which newer MSVC flags as warning C4238.
+# APPLY_STANDARD_SETTINGS builds plugins with /WX, so that warning broke
+# the Windows release build. Silence only C4238, only for that plugin.
+if(TARGET firebase_auth_plugin)
+  target_compile_options(firebase_auth_plugin PRIVATE /wd4238)
+endif()
+
 
 # === Installation ===
 # Support files are copied into place next to the executable, so that it can
