@@ -87,7 +87,9 @@ can't overwrite the new owner's result.
 **Auth:** the desktop worker claims, extends leases and reports
 (`worker_flutter/lib/worker/sim_api.dart`) with the signed-in user's
 Firebase ID token. The worker routes check it with `verifyAllowedUser`,
-like every other route.
+like every other route. When the API answers 401, `ApiClient` forces a
+fresh ID token and sends the request once more; a second 401 surfaces as
+`ApiAuthException`.
 
 **No Pub/Sub anywhere in the dispatch path.** Replaced 2026-04-15 after a
 single auth hiccup silently killed the subscription stream for three days.
