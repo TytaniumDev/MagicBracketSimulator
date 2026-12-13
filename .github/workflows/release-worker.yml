@@ -276,6 +276,13 @@ jobs:
             echo "SENTRY_AUTH_TOKEN_WORKER=$SENTRY_TOKEN" >> "$GITHUB_ENV"
           fi
 
+      # subosito/flutter-action unpacks the Flutter SDK with `unzip`, which
+      # the windows-latest image no longer has; without a cached SDK the
+      # step fails with "unzip: command not found".
+      - name: Install unzip
+        shell: bash
+        run: command -v unzip || choco install unzip -y --no-progress
+
       - name: Install Flutter
         uses: subosito/flutter-action@v2
         with:
