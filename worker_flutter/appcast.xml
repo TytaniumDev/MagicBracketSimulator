@@ -23,6 +23,30 @@
     <description>Desktop worker for the Magic Bracket Simulator project.</description>
     <language>en</language>
     <item>
+      <title>Version 0.2.276 (Windows)</title>
+      <sparkle:os>windows</sparkle:os>
+      <pubDate>Sun, 13 Dec 2026 18:45:58 +0000</pubDate>
+      <sparkle:version>0.2.276+328</sparkle:version>
+      <sparkle:shortVersionString>0.2.276</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>10.0</sparkle:minimumSystemVersion>
+      <enclosure url="https://github.com/TytaniumDev/MagicBracketSimulator/releases/download/worker-v0.2.276/MagicBracketWorker-Installer.exe"
+                 sparkle:dsaSignature="MEYCIQCqnXQNOQoU8judUhQXCWI4TuF34gZIc41y/bH00S7mgAIhAMXmB/FuYlEsCw8Do/qLRmYLEmWt5H0roTqtDe8ubOI0"
+                 length="19605412"
+                 type="application/octet-stream" />
+    </item>
+    <item>
+      <title>Version 0.2.276 (macOS)</title>
+      <sparkle:os>macos</sparkle:os>
+      <pubDate>Sun, 13 Dec 2026 18:45:58 +0000</pubDate>
+      <sparkle:version>328</sparkle:version>
+      <sparkle:shortVersionString>0.2.276</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>
+      <enclosure url="https://github.com/TytaniumDev/MagicBracketSimulator/releases/download/worker-v0.2.276/MagicBracketWorker-macos.zip"
+                 sparkle:edSignature="BcSGsj4DjsmF7E8QqsjioUkaqmMpALDH+2wotoqaPiFWdOEGGEIqDhgr/wYh9SxwvzCAOBw4RfXWVrRn/VsVAA=="
+                 length="43323601"
+                 type="application/octet-stream" />
+    </item>
+    <item>
       <title>Version 0.2.273 (Windows)</title>
       <sparkle:os>windows</sparkle:os>
       <pubDate>Sun, 15 Nov 2026 18:22:16 +0000</pubDate>
