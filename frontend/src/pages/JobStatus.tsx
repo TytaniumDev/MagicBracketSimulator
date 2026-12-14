@@ -672,7 +672,7 @@ export default function JobStatusPage() {
                 {logViewTab === 'condensed' && logs.game && (
                   <div className="space-y-4">
                     <p className="text-xs text-gray-400">
-                      This is the condensed data sent to the AI for bracket analysis.
+                      This is the condensed summary of the game.
                     </p>
                     <div className="bg-gray-900 rounded p-3">
                       <h4 className="text-xs font-semibold text-gray-500 mb-2">

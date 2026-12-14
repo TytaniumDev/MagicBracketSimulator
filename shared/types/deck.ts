@@ -37,6 +37,38 @@ export interface DeckDetail {
   link: string | null;
 }
 
+/** The five Game Changer groups from the December 14, 2026 Commander Brackets update. */
+export type GameChangerCategory =
+  | 'disruption'
+  | 'tutor'
+  | 'resourceAdvantage'
+  | 'permanentFastMana'
+  | 'comboPiece';
+
+export interface GameChangerHit {
+  /** Card name as the Game Changers list spells it. */
+  name: string;
+  category: GameChangerCategory;
+}
+
+/**
+ * What a deck's cards say about its Commander Bracket. This checks card limits
+ * only; intent (extra turns, mass land denial, most combos) is up to the player.
+ */
+export interface BracketCheck {
+  /** Game Changers in the deck (commanders included), in list order. */
+  gameChangers: GameChangerHit[];
+  /** How many of `gameChangers` are Permanent Fast Mana. */
+  fastManaCount: number;
+  /** Known two-card combos found in the deck, each as its two card names. */
+  twoCardCombos: [string, string][];
+  /**
+   * Lowest bracket the deck's cards allow. 1 means Bracket 1 or 2, which share
+   * the same card limits and differ only in what the deck is built for.
+   */
+  lowestBracket: 1 | 3 | 4 | 5;
+}
+
 export interface DeckDetailResponse {
   deck: DeckDetail;
   /**
@@ -48,4 +80,6 @@ export interface DeckDetailResponse {
   /** Main deck, in decklist order. */
   cards: DeckCard[];
   stats: DeckStats | null;
+  /** Null when the decklist isn't available. */
+  bracket: BracketCheck | null;
 }
