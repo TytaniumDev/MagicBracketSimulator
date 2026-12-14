@@ -80,6 +80,17 @@ test('a deck that left the library still gets its results from the rating', () =
   assertEqual(body.stats?.wins, 4, 'stats');
 });
 
+test('a deck in the library gets a bracket check that counts its commanders', () => {
+  const dck = '[commander]\n1 Tergrid, God of Fright\n[main]\n1 Sol Ring\n1 Demonic Tutor';
+  const bracket = buildDeckDetail('temur', DECK, { dck }, RATING)!.bracket!;
+  assertEqual(bracket.gameChangers.map((g) => g.name), ['Tergrid, God of Fright', 'Demonic Tutor'], 'Game Changers');
+  assertEqual(bracket.lowestBracket, 3, 'bracket');
+});
+
+test('a deck without a decklist has no bracket check', () => {
+  assertEqual(buildDeckDetail('temur', null, null, RATING)!.bracket, null, 'no bracket');
+});
+
 test('an unknown deck is not found', () => {
   assertEqual(buildDeckDetail('nope', null, null, null), null, 'not found');
   assertEqual(buildDeckDetail('nope', null, null, { ...RATING, deckName: undefined }), null, 'rating without a name');

@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import type { DeckStats } from '@shared/types/deck';
+import { BracketCheckPanel } from '../components/BracketCheckPanel';
 import { CardImpactTable } from '../components/CardImpactTable';
 import { ColorIdentity } from '../components/ColorIdentity';
 import { DeckList } from '../components/DeckList';
@@ -54,8 +55,8 @@ function DeckStatsPanel({ stats }: { stats: DeckStats | null }) {
 }
 
 /**
- * Deck page: metadata, results across every recorded game, and the decklist
- * with hover card previews.
+ * Deck page: metadata, results across every recorded game, a bracket check,
+ * and the decklist with hover card previews.
  */
 export default function DeckPage() {
   const { id } = useParams<{ id: string }>();
@@ -105,7 +106,7 @@ export default function DeckPage() {
     );
   }
 
-  const { deck, decklistAvailable, commanders, cards, stats } = data;
+  const { deck, decklistAvailable, commanders, cards, stats, bracket } = data;
   const cardCount = [...commanders, ...cards].reduce((sum, c) => sum + c.quantity, 0);
 
   return (
@@ -139,6 +140,13 @@ export default function DeckPage() {
         <h2 className="text-lg font-semibold text-white mb-3">Results</h2>
         <DeckStatsPanel stats={stats} />
       </section>
+
+      {bracket && (
+        <section>
+          <h2 className="text-lg font-semibold text-white mb-3">Bracket check</h2>
+          <BracketCheckPanel check={bracket} />
+        </section>
+      )}
 
       <section>
         <h2 className="text-lg font-semibold text-white">Most game-swinging cards</h2>

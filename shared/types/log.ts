@@ -22,7 +22,7 @@ export type EventType =
   | 'draw_extra';
 
 // ---------------------------------------------------------------------------
-// Condensed game (for AI bracket analysis)
+// Condensed game
 // ---------------------------------------------------------------------------
 
 export interface GameEvent {

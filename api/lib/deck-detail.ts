@@ -4,6 +4,7 @@
  * removed) still has results on the leaderboard, so it gets a page built
  * from the rating's denormalized metadata, without a decklist.
  */
+import { assessBracket } from './bracket/assess-bracket';
 import { parseDckCards } from './dck-cards';
 import { toDeckStats } from './deck-stats';
 import type { DeckListItem } from './deck-store-factory';
@@ -35,6 +36,7 @@ export function buildDeckDetail(
       commanders,
       cards: main,
       stats,
+      bracket: assessBracket([...commanders, ...main]),
     };
   }
 
@@ -53,5 +55,6 @@ export function buildDeckDetail(
     commanders: [],
     cards: [],
     stats,
+    bracket: null,
   };
 }
