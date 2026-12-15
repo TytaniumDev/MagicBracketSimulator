@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import type { DeckStats } from '@shared/types/deck';
+import { BracketCheckPanel } from '../components/BracketCheckPanel';
 import { CardImpactTable } from '../components/CardImpactTable';
 import { ColorIdentity } from '../components/ColorIdentity';
 import { DeckList } from '../components/DeckList';
@@ -8,6 +9,7 @@ import { Spinner } from '../components/Spinner';
 import { WinTurnTooltip } from '../components/WinTurnTooltip';
 import { useDeck, useDeckCardImpact, useScryfallCards } from '../hooks/useDeck';
 import { onlyDeckCards } from '../utils/card-impact';
+import { cardLookups, deckDefaultSet } from '../utils/card-printing';
 
 function StatTile({ label, value, detail }: { label: string; value: string; detail?: string }) {
   return (
@@ -53,8 +55,8 @@ function DeckStatsPanel({ stats }: { stats: DeckStats | null }) {
 }
 
 /**
- * Deck page: metadata, results across every recorded game, and the decklist
- * with hover card previews.
+ * Deck page: metadata, results across every recorded game, a bracket check,
+ * and the decklist with hover card previews.
  */
 export default function DeckPage() {
   const { id } = useParams<{ id: string }>();
@@ -66,13 +68,15 @@ export default function DeckPage() {
     () => (data ? [...data.commanders, ...data.cards].map((c) => c.name) : []),
     [data],
   );
+  // Look cards up in the deck's own printings, so previews show its art.
   // Without a decklist, look up the cards the deck was seen playing instead,
   // so the impact table still gets images and types.
-  const lookupNames = useMemo(
-    () => (data?.decklistAvailable ? cardNames : (cardImpact.data?.cards ?? []).map((c) => c.name)),
-    [data?.decklistAvailable, cardNames, cardImpact.data],
-  );
-  const scryfall = useScryfallCards(lookupNames);
+  const lookups = useMemo(() => {
+    if (!data?.decklistAvailable) return (cardImpact.data?.cards ?? []).map((c) => ({ name: c.name }));
+    const defaultSet = deckDefaultSet(data.deck.isPrecon, data.commanders);
+    return cardLookups([...data.commanders, ...data.cards], defaultSet);
+  }, [data, cardImpact.data]);
+  const scryfall = useScryfallCards(lookups);
   const impactCards = useMemo(
     () => {
       if (!cardImpact.data) return [];
@@ -102,7 +106,7 @@ export default function DeckPage() {
     );
   }
 
-  const { deck, decklistAvailable, commanders, cards, stats } = data;
+  const { deck, decklistAvailable, commanders, cards, stats, bracket } = data;
   const cardCount = [...commanders, ...cards].reduce((sum, c) => sum + c.quantity, 0);
 
   return (
@@ -136,6 +140,13 @@ export default function DeckPage() {
         <h2 className="text-lg font-semibold text-white mb-3">Results</h2>
         <DeckStatsPanel stats={stats} />
       </section>
+
+      {bracket && (
+        <section>
+          <h2 className="text-lg font-semibold text-white mb-3">Bracket check</h2>
+          <BracketCheckPanel check={bracket} />
+        </section>
+      )}
 
       <section>
         <h2 className="text-lg font-semibold text-white">Most game-swinging cards</h2>

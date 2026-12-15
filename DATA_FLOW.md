@@ -8,19 +8,26 @@ network at each step.
 
 ## 0. Work dispatch (how a worker gets a simulation to run)
 
-Both local and GCP modes share one path: a worker polls the API for the next
-PENDING simulation it's allowed to run. There is no Pub/Sub subscription, no
-server-side broker, no push delivery. Firestore (or SQLite) is the only work
-queue.
+Both local and GCP modes share one path: the desktop worker
+(`worker_flutter/`) asks the API for the next PENDING simulation it's allowed
+to run. There is no Pub/Sub subscription, no server-side broker, no push
+delivery. Firestore (or SQLite) is the only work queue.
 
 1. **Job created:** `POST /api/jobs` (or `POST /api/coverage/next-job`) writes
    the job row and then calls `initializeSimulations(jobId, count)` to create
-   one PENDING sim doc per container.
-2. **Notify (best-effort):** the API fires `pushToAllWorkers('/notify', {})`
-   to wake online workers immediately. If no worker is reachable, the next
-   poll tick picks up the work. The Docker worker polls every 3 s while it
-   finds work and backs off to `MAX_IDLE_POLL_MS` (default 60 s) while idle.
-3. **Worker poll:** each worker runs a loop: acquire a semaphore slot, then
+   one PENDING sim doc per container. User jobs go through `queueJob`
+   (`api/lib/queue-job.ts`), which also schedules the Cloud Tasks recovery
+   check; a reused idempotency key returns the existing job without
+   rewriting its sims. A pod run is queued in one request: `POST
+   /api/pod-runs` with `{ deckIds, simulations, idempotencyKey }` runs
+   `queuePodRun` (`api/lib/queue-pod-run.ts`), which reads the decks once,
+   queues every 4-deck pod with `queueJob` eight at a time (pod `i` keyed
+   `${idempotencyKey}-pod${i}`, so a retry reuses pods already queued), then
+   saves the run.
+2. **Wake-up:** the desktop worker listens (read-only) to Firestore for
+   `simulations where state == PENDING`. Each change, a finished sim or a
+   capacity change starts its claim loop (`WorkerEngine._tryClaimLoop`).
+3. **Claim:** while it has free capacity, the worker calls
    `GET /api/jobs/claim-sim?workerId=...&workerName=...&lease=1`. The
    endpoint atomically flips the oldest claimable sim to RUNNING, promotes
    its job from QUEUED to RUNNING if this is its first claim, and returns
@@ -35,13 +42,11 @@ queue.
    job ended or was deleted so they don't sit at the front of the queue. With `lease=1` the sim is reserved until `leaseExpiresAt` (3 min);
    a RUNNING sim whose lease has run out counts as claimable, so another
    worker takes it over (see **Crash recovery**).
-   Every response (200 or 204) carries the worker's current concurrency
-   override in the `X-Max-Concurrent-Override` header so runtime changes
-   propagate within one poll interval even when the push `/config` path is
-   unreachable (worker behind NAT / `WORKER_API_URL` unset).
-4. **Run:** the worker calls `GET /api/jobs/:id` for deck data (the Docker
-   worker with `X-Worker-Secret`, the desktop worker with `?view=worker` and
-   its user token; `JobLoader` keeps the last 8 jobs), runs the simulation,
+4. **Run:** the worker calls `GET /api/jobs/:id?view=worker` for deck data
+   and `gamesPerSim` (`JobLoader` keeps the last 8 jobs), runs the
+   simulation as one local Forge process that plays `gamesPerSim` games
+   (`SimRunner`, `-n`; the API sizes sims by `GAMES_PER_CONTAINER`, so a
+   job of N games has N / 4 sims),
    and reports status via `PATCH /api/jobs/:id/simulations/:simId` (see §2
    below). Job docs list their 4 decks as `seats: [{deckId, name, link,
    colorIdentity}]`, filled from each deck when the job is created
@@ -51,8 +56,7 @@ queue.
    same way.
 5. **Hold the lease:** while the sim runs, the worker calls
    `POST /api/jobs/:id/simulations/:simId/lease` with `{ workerId }` about
-   once a minute (`keepSimLease` in `worker/src/sim-lease.ts`,
-   `SimLeaseKeeper` in the desktop worker). The answer is `extended` (keep
+   once a minute (`SimLeaseKeeper`). The answer is `extended` (keep
    going), `cancelled` (the job was cancelled: stop and report CANCELLED) or
    `lost` (another worker holds the sim now: stop and report nothing).
 
@@ -66,11 +70,13 @@ once its `workerId` is missing from the 120 s active-workers list.
 
 **Active workers (presence):** the active-workers list comes from Realtime
 Database `presence/{workerId}` entries (`shared/types/worker-presence.ts`):
-an entry seen within the window counts as online. The Docker worker's
-`POST /api/workers/heartbeat` writes its entry through the API every 60 s;
-the desktop worker writes its own entry every 60 s with an onDisconnect
-delete. The API reads presence for recovery (FAILED-sim retry, sims without
-a lease) and for push; the frontend's `useWorkerStatus` subscribes to it.
+an entry seen within the window counts as online. The desktop worker writes
+its own entry every 60 s with an onDisconnect delete. Before its first write
+it calls `GET /api/me` (`worker_flutter/lib/worker/access_check.dart`), which
+writes the account's `approved/{uid}` entry that the presence rules check;
+an account that is not approved yet stays out of presence. The API reads presence
+for recovery (FAILED-sim retry, sims without a lease) and health checks; the
+frontend's `useWorkerStatus` subscribes to it.
 None of this touches Firestore.
 Stuck-for-too-long sims (> 2.5 h) and always-retryable FAILED sims are reset
 to PENDING the same way and reclaimed by the next poll. The PATCH handler
@@ -78,12 +84,12 @@ drops a report whose `workerId` no longer owns the sim
 (`{ updated: false, reason: 'not_owner' }`), so a worker that lost its lease
 can't overwrite the new owner's result.
 
-**Flutter desktop worker:** claims, extends leases and reports through the
-same endpoints as the Docker worker (`worker_flutter/lib/worker/sim_api.dart`),
-with the signed-in user's Firebase ID token instead of `X-Worker-Secret`
-(`isWorkerOrAllowlistedUser` in `api/lib/worker-auth.ts`). It still listens
-to Firestore for `simulations where state == PENDING`, but only as a
-read-only signal to try a claim.
+**Auth:** the desktop worker claims, extends leases and reports
+(`worker_flutter/lib/worker/sim_api.dart`) with the signed-in user's
+Firebase ID token. The worker routes check it with `verifyAllowedUser`,
+like every other route. When the API answers 401, `ApiClient` forces a
+fresh ID token and sends the request once more; a second 401 surfaces as
+`ApiAuthException`.
 
 **No Pub/Sub anywhere in the dispatch path.** Replaced 2026-04-15 after a
 single auth hiccup silently killed the subscription stream for three days.
@@ -92,31 +98,19 @@ resilient to transient auth or network issues.
 
 ---
 
-## 1. Simulation container (Docker)
+## 1. Forge run (desktop worker)
 
-- **Where:** Inside the simulation container (Java + Forge).
-- **What happens:** Forge runs the games and writes a **raw text log** to
-**stdout** (one concatenated log per container run, e.g. 4 games).
-- **Network:** None. The log stays in the container until the process exits.
+- **Where:** On the worker's machine. `SimRunner`
+(`worker_flutter/lib/worker/sim_runner.dart`) starts Forge as a local Java
+process; Forge runs the games and writes a **raw text log** to **stdout**.
+- **Processing:** `parseGameLog` reads the winner and winning turn of each
+game from the log, mirroring `extractWinner` / `extractWinningTurn` in
+`api/lib/condenser/turns.ts`, for the status report. The worker does **not**
+run the full condense/structure pipeline; that happens in the API.
 
 ---
 
-## 2. Worker (Node.js)
-
-- **Where:** Same machine as Docker; the worker spawns the container and reads
-its stdout.
-
-**Processing (all in worker memory, no extra network):**
-
-- `**docker-runner.ts`:** Reads stdout into a single string `logText` when the
-container exits.
-- `**worker.ts`** uses `**worker/src/condenser.ts**` only for lightweight
-parsing:
-  - `splitConcatenatedGames(logText)` → one string per game
-  - `extractWinner(game)` / `extractWinningTurn(game)` per game
-  → produces `winners[]` and `winningTurns[]` for status updates.
-  The worker does **not** run the full condense/structure pipeline; that
-  happens in the API.
+## 2. Worker reporting
 
 **Network (worker → API):**
 
@@ -127,18 +121,14 @@ parsing:
 | 2    | **POST** `/api/jobs/:id/logs/simulation`     | Raw log upload: `{ filename, logText }`. `logText` is bounded to **10 MB** (`MAX_LOG_BYTES` in `api/lib/log-store.ts`); oversize uploads are rejected with HTTP 413.                                                          |
 
 
-Order in code: the raw log is uploaded first (POST), then the status is
-reported (PATCH). Reporting the job's last sim starts aggregation, which
+Order in code: the raw log is uploaded first (`LogUploader`), then the
+status is reported (`SimApi.reportResult`), both through `ApiClient` with the
+signed-in user's Firebase ID token. Reporting the job's last sim starts aggregation, which
 reads the uploaded logs, so the upload has to land first. A failed upload is
 logged and the status is still reported.
 
-**Flutter desktop worker:** same two calls in the same order (`LogUploader`,
-then `SimApi.reportResult`), through `ApiClient` with the signed-in user's
-Firebase ID token; the API accepts that token in place of `X-Worker-Secret`
-when that user has been given access, i.e. their `users/{uid}` record has
-status `allowed` (`isWorkerOrAllowlistedUser` in `api/lib/worker-auth.ts`). The desktop
-worker has no worker secret. A FAILED report does not count toward the
-job's finished sims; stale-job recovery retries the sim.
+A FAILED report does not count toward the job's finished sims; stale-job
+recovery retries the sim.
 
 **Log upload size cap:** `POST /api/jobs/:id/logs/simulation` enforces the
 10 MB `MAX_LOG_BYTES` cap in three places:
@@ -174,21 +164,26 @@ store (SQLite or Firestore). Firestore stores every time as a Timestamp
 `SimulationStatus` carry them as ISO strings.
 - Uses an **atomic counter** (`FieldValue.increment(1)` on
 `completedSimCount`) to detect when all sims are done — O(1) instead of
-scanning the entire subcollection. When `completedSimCount >= totalSimCount`,
-triggers `**aggregateJobResults(jobId)`** in the background.
-- FAILED sims are **not** terminal for aggregation — they get retried by the
-worker locally (up to 2 retries) or by Cloud Tasks recovery. Only
+scanning the entire subcollection. The same write adds the sim's games
+(one per winner it reported, `reportedGameCount` in `api/lib/job-utils.ts`)
+to `gamesCompleted`, so progress shows games actually played. When
+`completedSimCount >= totalSimCount`, triggers
+`**aggregateJobResults(jobId)`** in the background.
+- FAILED sims are **not** terminal for aggregation — stale-job recovery
+(Cloud Tasks or the sweeper) resets them to PENDING for a retry. Only
 COMPLETED/CANCELLED count as "done".
 
 **Other aggregation triggers:**
 
 - **Cloud Tasks recovery** (`POST /api/jobs/:id/recover`): scheduled at job
 creation (T+10min). If the job is still active when the task fires, runs
-`recoverStaleJob` once and reschedules for 5 more minutes. Replaces the
-former background polling scanner.
+`recoverStaleJob` once and schedules an unnamed follow-up check 5 minutes
+later. The first check is named after the job and deleted when the job
+ends; a follow-up that fires after the job ended does nothing. Replaces
+the former background polling scanner.
 - **Job cancellation** (`POST /api/jobs/:id/cancel`): triggers aggregation so
-`structured.json` gets created from whatever sims completed before
-cancellation.
+the game index (`games.json`) gets created from whatever sims completed
+before cancellation.
 - **Stale-job sweeper** (`POST /api/admin/sweep-stale-jobs`, see
 `api/lib/stale-sweeper.ts` and `docs/STALE_SWEEPER.md`): fired by Cloud
 Scheduler every 15 minutes. For each active job it (a) hard-fails any
@@ -213,28 +208,37 @@ no lifecycle rule: raw logs are kept forever.
 **When aggregation runs (`aggregateJobResults`):**
 
 - **Where:** API server (job-store-factory + log-store).
+- **Memory:** the API is one 1 GiB instance and jobs go up to 1000 games, so
+  aggregation never holds a job's logs at once. Raw logs are about 100 KB per
+  game, and parsing a whole 1000-game job in one pass peaked at about 1.6 GB.
+- **Missing games:** after indexing, aggregation compares the games found
+  with the completed sims × `GAMES_PER_CONTAINER`. A shortfall (a worker
+  playing too few games per sim, or a sim log that never reached storage) is
+  logged and sent to Sentry as a warning (`aggregation-game-count`); the job
+  still aggregates the games it has.
 - **Steps:**
-  1. `**getRawLogs(jobId)`** — loads all raw logs for the job (from local disk
-    or GCS) and splits each simulation's file into single games
-    (`splitConcatenatedGames`). Every reader of raw logs goes through it.
-  2. `**ingestLogs(jobId, rawLogs, deckNames, deckLists)**` (log-store):
-    - `splitConcatenatedGames` on each log (a no-op on logs already split)
-     → list of per-game raw strings.
-    - `**condenseGames(expandedLogs)**` — full condense pipeline
-    (api/lib/condenser): filter, classify, turn metrics, etc. →
-    `CondensedGame[]`.
-    - `**structureGames(expandedLogs, deckNames)**` — full structure pipeline →
-    `StructuredGame[]`.
-  3. **Storage:** only the derived data is written; raw logs stay as
-     uploaded.
-    - **Local:** `meta.json` (contains `condensed` and `structured`).
-    - **GCP:** `condensed.json` + `structured.json` in GCS, gzipped.
+  1. `**buildGameIndex(jobId, deckNames, visit)**` (log-store) walks the raw
+    logs with `forEachRawGame`: it reads 8 simulation files at a time (from
+    local disk or GCS), splits each into single games
+    (`splitConcatenatedGames`) and yields to other requests between files.
+    Every reader of raw logs goes through `forEachRawGame`. For each game it:
+    - runs `**structureGame(game, deckNames)**` and keeps only the winner and
+     winning turn, plus where the game is (file and position in it);
+    - calls `visit(game)`, which aggregation uses to run `parseGameCards`
+     for card stats (step 5), so the logs are read once.
+  2. **Storage:** `saveGameIndex` writes the index, `{ deckNames, games: [{
+     file, index, winner?, winningTurn? }] }` (about 90 bytes a game). Raw
+     logs stay as uploaded; no condensed or structured data is stored.
+    - **Local:** `logs-data/{jobId}/games.json`.
+    - **GCP:** `jobs/{jobId}/games.json` in GCS, gzipped.
+  3. The index's games feed steps 4 and 5.
   4. **Job results:** `computeJobResults` (`api/lib/job-results.ts`) turns
-     each structured game's winner into a seat with `seatOfPlayer`
+     each indexed game's winner into a seat with `seatOfPlayer`
      (`api/lib/condenser/deck-match.ts`: deck name match, and the Forge
      player number `Ai(N)` when the same deck sits in two seats), then
      `setJobResults` stores `results: { gamesPlayed, seats: [{ wins,
-     avgWinTurn }] }`, index-aligned with the job's `seats`. The frontend
+     avgWinTurn }] }`, index-aligned with the job's `seats`, and sets
+     `gamesCompleted` to `gamesPlayed`. The frontend
      shows wins by deck name with `winsByName` (`shared/types/job.ts`).
   5. **Per-deck stats (fire-and-forget):**
     - `processJobForRatings` — win/game counters behind the leaderboard and
@@ -248,18 +252,23 @@ no lifecycle rule: raw logs are kept forever.
      The same transaction copies each rated deck's `summary: { gamesPlayed,
      wins, winRate }` onto its `decks/{deckId}` doc, so `GET /api/decks`
      lists win stats without reading any stats docs (SQLite joins the
-     `ratings` rows in at read time). A data wipe clears these summaries.
-     There is no per-game record; per-game facts stay in `structured.json`.
-    - `processJobForCardStats` (`api/lib/card-impact/service.ts`) — runs
-     `parseGameCards` on the raw logs already loaded in step 1 (no extra log
-     reads) and adds each game to the deck's card counters in one
+     `ratings` rows in at read time). Deleting a job (`removeJob`) updates them
+     too, and a data wipe clears them.
+     There is no per-game record in Firestore; per-game facts stay in the raw
+     logs and `games.json`.
+    - `processJobsForCardStats` (`api/lib/card-impact/service.ts`) — takes
+     the `parseGameCards` summaries made in step 1 (no extra log reads) and
+     adds each game to the deck's card counters in one
      `decks/{deckId}/stats/cards` document (SQLite: `card_stats` table) via one
      read-modify-write per deck. The document lists counted job ids, so
      re-running aggregation or the `POST /api/admin/backfill-card-stats`
      backfill never double counts. The backfill (the leaderboard's admin
      "Rebuild card stats" button pages through it) batches each page of jobs
-     into one write per deck, parsing each job's raw logs as it reads them
-     (`parseCardStatsJob`) so only one job's logs are in memory at a time.
+     into one write per deck, parsing each game with `forEachRawGame` as it
+     reads it, so only a few raw log files are in memory at a time.
+     Each counted job also gets a receipt next to its logs,
+     `card-stats.json` (`{ version, decks: { [deckId]: DeckCardStats } }`):
+     what it added to each deck, so deleting it can subtract it (step 8).
      Documents also carry `version`
      (`CARD_STATS_VERSION`); counters from an older parser are discarded on
      read and rebuilt by the next job or the backfill. `GET
@@ -273,14 +282,35 @@ no lifecycle rule: raw logs are kept forever.
      `pods_with_results`). One transaction reads the job, adds its seats with
      `addPodResults` (`shared/types/pod-run.ts`) and sets the job's
      `appliedStats.podRun` (SQLite: `jobs.pod_run_applied`). Saving a run
-     (`POST /api/pod-runs`) sets `podRunId` on each of its jobs and totals the
+     (the last step of `POST /api/pod-runs`) sets `podRunId` on each of its jobs and totals the
      ones that already have results in the same way, so a job finishing while
      its run is saved counts once.
   7. `**setJobCompleted(jobId)`** — job status set to COMPLETED (or left
     CANCELLED if it was cancelled).
+  8. **Deleting a job takes it back out** (`DELETE /api/jobs/:id`, `POST
+     /api/jobs/bulk-delete`, both via `deleteJobCompletely` in
+     `api/lib/job-delete.ts`). Before deleting the job, its sims and its
+     logs, `removeJobFromStats` (`api/lib/job-stats-rollback.ts`) undoes
+     steps 5 and 6, each guarded by the same per-job marks so a retry never
+     subtracts twice:
+    - `removeJobFromRatings` re-resolves the job's `games.json` winners and
+     `RatingStore.removeJob` subtracts them and the pair games in one
+     transaction, clearing `appliedStats.ratings`.
+    - `removeJobFromCardStats` subtracts the `card-stats.json` receipt from
+     each deck that lists the job and drops its id
+     (`CardStatsStore.removeJob`). A job counted without a receipt is
+     counted again from its raw logs first.
+    - `PodRunStore.removeJob` subtracts the job's results from its run's
+     `standings` (`removePodResults`), drops it from every run's `jobIds`,
+     and deletes a run left with no jobs.
+     If any of these throws, nothing is deleted and the delete can be retried.
+     The data wipe (`npm run wipe-data`) skips the rollback, since it deletes
+     every stat too; `--keep-decks` keeps imported decks.
 
-So: **condensing and structuring** of logs happens **only in the API**, during
-aggregation, using the raw logs that workers previously uploaded.
+So: **condensing and structuring** of logs happens **only in the API**:
+aggregation structures each game once to index it, and the per-game log
+endpoint (section 4) builds a game's condensed and structured views again
+when someone opens that game.
 
 **Life total tracking:** `calculateLifePerTurn()` in `api/lib/condenser/turns.ts`
 parses Forge's native `Life: Life: PlayerName oldValue > newValue` log entries
@@ -298,13 +328,6 @@ deck names stored in the DB (e.g. `"Blood Rites"`). It handles exact match,
 `Ai(N)-` prefix with endsWith, and precon set suffixes (startsWith after
 stripping the Ai prefix). A frontend copy lives at
 `frontend/src/utils/deck-match.ts`.
-
-**Legacy route (unused):**
-
-- `**POST /api/jobs/:id/logs`** — bulk log ingest: accepts `{ gameLogs,
- deckNames, deckLists }` all at once. Still exists in the codebase but is
-unused by the current worker, which uploads per-simulation via
-`/logs/simulation` instead.
 
 ---
 
@@ -344,9 +367,10 @@ unused by the current worker, which uploads per-simulation via
   - In GCP mode, Firestore `onSnapshot` overlays real-time field updates on top of the cached REST data.
   - Both modes share the same TanStack Query cache — components are mode-agnostic.
 
-- `gamesCompleted` is **derived** from the atomic `completedSimCount` counter
-  (COMPLETED sims * GAMES_PER_CONTAINER). The stored `job.gamesCompleted`
-  field is only a fallback.
+- `gamesCompleted` is the job's `gamesCompleted` counter: the games its
+  finished sims reported while it runs, replaced by the games found in the
+  logs (`results.gamesPlayed`) when it aggregates. Nothing multiplies sims by
+  `GAMES_PER_CONTAINER`; that constant only plans how many sims a job gets.
 
 **One-off job fetch:**
 
@@ -355,121 +379,35 @@ unused by the current worker, which uploads per-simulation via
 
 **After job is COMPLETED/FAILED/CANCELLED (when UI needs logs):**
 
-- **GET** `/api/jobs/:id/logs/structured`
-  - Returns `{ games: StructuredGame[], deckNames?: string[] }` — precomputed
-  structured games (e.g. for Deck Actions view).
-- When the user opens the log panel:
-  - **GET** `/api/jobs/:id/logs/raw` → raw log strings (e.g. `gameLogs[]`).
-  - **GET** `/api/jobs/:id/logs/condensed` → precomputed `CondensedGame[]`.
-- **Fallback computation:** if precomputed artifacts (`condensed.json`,
-`structured.json`) don't exist (e.g. for FAILED jobs where aggregation
-never ran), logs are recomputed on-the-fly from raw logs in `log-store.ts`.
+Nothing loads until the user clicks "Load Deck Actions" or opens the detailed
+logs. Then `useJobLogs` fetches:
+
+- **GET** `/api/jobs/:id/logs/games` → `{ deckNames?, games: [{ winner?,
+  winningTurn? }] }` (`GameListResponse`), from the stored game index. It
+  fills the game picker and is the second step of the win tally fallback in
+  `useWinData`.
+- **GET** `/api/jobs/:id/logs/games/:n` → one game, counted from 0:
+  `{ raw, condensed, structured }` (`GameLogResponse`). The API reads that
+  game's raw log file and runs `condenseGame` and `structureGame` on it.
+  Deck Actions shows `structured`; the detailed logs' tabs show `condensed`
+  and `raw`. Picking another game fetches only that game (about 450 KB), and
+  the last game stays on screen until it arrives.
+- **Fallback computation:** a job with raw logs but no `games.json` (a FAILED
+  job whose aggregation never ran) gets its index built on the fly by
+  `getGameIndex`; it is not saved.
 
 So the frontend only receives **job + sim status** via Firestore onSnapshot
-(GCP) or REST polling (local); **raw/condensed/structured** are separate GETs
-that hit the artifacts produced during API-side aggregation (or recomputed on
-demand).
+(GCP) or REST polling (local); game logs are separate GETs, one game at a
+time.
 
----
-
-## 5. Race conditions & guard rails
-
-Three guards prevent double-counting and stale state in the simulation
-reporting path:
-
-1. **Terminal state guard** (`PATCH simulations/[simId]/route.ts`): Before
-applying any state update, the handler checks whether the sim is already
-COMPLETED or CANCELLED. If so, it returns `{ updated: false,
-reason: 'terminal_state' }` and skips the write. This prevents a worker
-that's just finishing a sim from writing stale RUNNING updates on top of a
-COMPLETED status (e.g. if the sweeper reclaimed the sim concurrently).
-
-2. **Conditional COMPLETED update** (`PATCH simulations/[simId]/route.ts`):
-When transitioning to COMPLETED, uses `conditionalUpdateSimulationStatus`
-which only applies the write if the sim's current state is PENDING, RUNNING,
-or FAILED. If the sim was already COMPLETED (e.g. a retried duplicate
-arrives), the update is skipped and aggregation is not triggered.
-
-3. **Aggregation idempotency** (`aggregateJobResults` in
-`job-store-factory.ts`): Checks `job.status !== 'COMPLETED' &&
-job.status !== 'FAILED'` before running. If the job was already aggregated
-(e.g. by a concurrent call from the scanner and the PATCH handler), the
-second call exits immediately.
-
----
-
-## 6. Auto-coverage system
-
-The coverage system automatically queues simulation jobs to ensure all deck
-pairs have sufficient game data for reliable Bayesian win-rate rankings.
-
-**Configuration (stored in `coverage_config` table/Firestore doc):**
-
-- `enabled` (boolean, default false) — toggle for the system
-- `targetGamesPerPair` (number, default 400) — minimum games required per pair
-
-**Coverage computation (`coverage-service.ts`):**
-
-- Reads every deck's `pairGames` (`RatingStore.getPairGameCounts`: one
-  collection-group query over the rating docs, one read per deck)
-- Builds a pair → game count map (cached for 5 minutes)
-- Compares against all possible pairs from `listAllDecks()`
-
-**Pod generation (greedy algorithm):**
-
-1. Pick the pair (A, B) with the fewest games played
-2. Greedily add deck C that maximizes under-covered pairs with {A, B, C}
-3. Greedily add deck D that maximizes under-covered pairs with {A, B, C, D}
-4. Result: a 4-player pod covering up to 6 under-covered pairs
-
-**Job creation flow (`POST /api/coverage/next-job`):**
-
-- Auth: worker secret only (no Firebase auth)
-- Guard: returns 200 with `{ reason }` if no work available. Possible reasons:
-  `disabled`, `active-job-exists`, `all-pairs-covered`, `deck-resolution-failed`
-- Creates a job with `simulations: 100`, `parallelism: 1`,
-  `source: 'coverage'`
-- Job enters the normal queue — same pipeline as user-created jobs
-
-**Worker integration (`worker.ts` polling loop):**
-
-- When no user jobs are queued, worker calls `POST /api/coverage/next-job`
-- If a coverage job is created, worker immediately polls to pick it up
-- User jobs always take priority — coverage only runs when idle
-
-**Job `source` field:**
-
-- `'user'` (default) — user-created via `POST /api/jobs`
-- `'coverage'` — system-generated by the coverage system
-- Stored in `jobs` table (SQLite) / Firestore doc
-- Coverage jobs skip user rate limiting
-
-**API endpoints:**
-
-| Endpoint | Auth | Purpose |
-|---|---|---|
-| `GET /api/coverage/config` | Any authenticated user | Read coverage config |
-| `PATCH /api/coverage/config` | Admin only | Toggle enabled, set target |
-| `GET /api/coverage/status` | Any authenticated user | Pair coverage progress |
-| `POST /api/coverage/next-job` | Worker secret | Generate and queue next pod |
-
-**Frontend (Leaderboard page):**
-
-- Progress bar: shows covered/total pairs and percentage
-- Admin toggle: enables/disables the coverage system
-- Target selector: configurable target games per pair (100, 200, 400, 800)
-
----
-
-## End-to-end summary
 
 
 | Layer                    | Processing                                                                                                                                                         | Network (data)                                                                                                                               |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Simulation container** | Writes raw Forge log to stdout                                                                                                                                     | None                                                                                                                                         |
+| **Forge**                | Writes raw Forge log to stdout                                                                                                                                     | None                                                                                                                                         |
 | **Worker**               | Reads stdout → one `logText`; splits and extracts winners/turns in memory; retries failed containers locally (2 attempts, 30s backoff)                             | → **PATCH** status (winners, winningTurns, state, durationMs); → **POST** raw `logText`                                                      |
-| **API**                  | Stores raw logs in Firestore/SQLite; atomic counter check on completion; runs **aggregation**: read raw logs, **condense + structure**, write artifacts + mark COMPLETED; cancels Cloud Tasks | ← PATCH (status), ← POST (raw log); → **GET** logs/raw, logs/condensed, logs/structured (when requested) |
-| **Frontend**             | Listens to Firestore `onSnapshot` (GCP) or polls REST via TanStack Query (local); fetches structured/raw/condensed only when needed                                                                   | ← **Firestore** onSnapshot (GCP) or REST polling (local); ← GET job; ← GET logs/structured, logs/raw, logs/condensed                                         |
+| **API**                  | Stores raw logs in Firestore/SQLite; atomic counter check on completion; runs **aggregation**: walk raw logs a few files at a time, index each game, write `games.json` + mark COMPLETED; cancels Cloud Tasks | ← PATCH (status), ← POST (raw log); → **GET** logs/games, logs/games/:n (when requested) |
+| **Frontend**             | Listens to Firestore `onSnapshot` (GCP) or polls REST via TanStack Query (local); fetches the game list and one game's logs only when needed                                                           | ← **Firestore** onSnapshot (GCP) or REST polling (local); ← GET job; ← GET logs/games, logs/games/:n                                         |
 
 
 ---
@@ -488,23 +426,19 @@ pairs have sufficient game data for reliable Bayesian win-rate rankings.
 | Derive job status | `api/lib/condenser/derive-job-status.test.ts` | `deriveJobStatus` from sim states |
 | Game log files | `api/test/game-logs.test.ts` | Local filesystem log utilities |
 | Simulation wins | `api/test/simulation-wins.test.ts` | Simulation win extraction |
-| Log store | `api/lib/log-store.test.ts` | `uploadSingleSimulationLog`, `getRawLogs`, `ingestLogs`, `getCondensedLogs`, `getStructuredLogs` (LOCAL mode, real filesystem + fixtures) |
+| Log store | `api/lib/log-store.test.ts` | `uploadSingleSimulationLog`, `forEachRawGame`, `buildGameIndex`, `getGameIndex`, `getGameLog` (LOCAL mode, real filesystem + fixtures) |
 | Status transition guards | `api/lib/store-guards.test.ts` | `conditionalUpdateSimulationStatus`: state transitions, terminal state rejection, retry paths, concurrent update scenarios |
 | Per-sim claim | `api/lib/claim-sim.test.ts` | `claimNextSim` (SQLite): oldest-first ordering, job promotion QUEUED→RUNNING, sim RUNNING update, skipping terminal jobs; leases: taking over an expired lease, `extendSimLease` extended/cancelled/lost |
-| Sim lease rules | `api/lib/sim-lease.test.ts`, `worker/src/sim-lease.test.ts`, `worker_flutter/test/worker/sim_lease_keeper_test.dart` | Expiry and claimability, lease extension answers, worker-side keeper stops on cancelled/lost and retries failed calls, idle poll backoff |
+| Sim lease rules | `api/lib/sim-lease.test.ts`, `worker_flutter/test/worker/sim_lease_keeper_test.dart` | Expiry and claimability, lease extension answers, worker-side keeper stops on cancelled/lost and retries failed calls |
 | Desktop worker API calls | `worker_flutter/test/worker/sim_api_test.dart`, `worker_flutter/test/worker/worker_engine_test.dart` | Claim with `lease=1`, lease and PATCH bodies; engine uploads the log before reporting, reports CANCELLED on a cancelled lease and nothing on a lost one |
-| Worker endpoint auth | `api/lib/worker-auth.test.ts` | `isWorkerOrAllowlistedUser`: worker secret, allowlisted user token, rejects non-allowlisted/invalid tokens |
-| Worker presence | `api/test/worker-presence.test.ts`, `worker_flutter/test/worker/worker_presence_test.dart` | Which entries count as online (stale window, updating window), mapping to `WorkerInfo`; desktop writes on connect/reconnect and each tick, arms the onDisconnect delete, removes on stop |
+| Worker presence | `api/test/worker-presence.test.ts`, `worker_flutter/test/worker/worker_presence_test.dart`, `worker_flutter/test/worker/access_check_test.dart` | Which entries count as online (stale window), mapping to `WorkerInfo`; desktop writes on connect/reconnect and each tick, arms the onDisconnect delete, removes on stop |
 | Flutter log upload | `worker_flutter/test/worker/log_uploader_test.dart` | Endpoint, bearer-token auth, signed-out no-op, non-throwing on errors |
-| Aggregation | `api/lib/job-store-aggregation.test.ts` | `aggregateJobResults`: guard conditions, main flow with real logs, CANCELLED handling, idempotency, FAILED sims not terminal |
+| Auto-coverage asks | `worker_flutter/test/worker/coverage_requester_test.dart`, `worker_flutter/test/worker/worker_engine_test.dart` | Ask throttling, immediate re-ask after a created job, failures never throw; idle engine asks, claims the new job's sims, and asks again on its tick |
+| Aggregation | `api/lib/job-store-aggregation.test.ts` | `aggregateJobResults`: guard conditions, main flow with real logs (game index written, results counted), CANCELLED handling, idempotency, FAILED sims not terminal |
 | Job results per seat | `api/lib/job-results.test.ts`, `api/lib/condenser/deck-match.test.ts`, `api/test/job-decks.test.ts` | Wins and average winning turn per seat, the same deck in two seats, unmatched winners; `seatOfPlayer`; seats filled at job creation and decklists read by seat |
 | Card impact | `api/lib/card-impact/card-impact.test.ts`, `api/test/card-stats-store.test.ts` | `parseGameCards` on Forge 2.0.10 and 2.0.15 logs (including cards that enter without being cast and stolen cards), `addGame`/`scoreCards` lifts, store idempotency per job and version rebuilds |
-| Pod run standings | `api/test/pod-run-store.test.ts`, `frontend/src/utils/pods.test.ts`, `frontend/src/pages/PodRun.test.tsx` | Saving a run totals jobs that already have results, `applyJob` counts each job once and skips jobs in no run, a job stays in its first run, ranking; the saved run page shows stored standings and loads pods only when asked |
+| Deleting a job | `api/test/job-delete.test.ts`, `api/test/rating-store.test.ts`, `api/test/card-stats-store.test.ts`, `api/test/pod-run-store.test.ts` | Deleting one of two aggregated jobs leaves exactly the other job's ratings, pair counts, card stats and run standings; a job without its receipt is recounted from its logs; empty runs are deleted; each store takes a job back only once |
+| Queueing jobs and pod runs | `api/test/queue-pod-run.test.ts` | A job gets one PENDING sim per `GAMES_PER_CONTAINER` games; a reused key returns the job without touching its sims; a pod run queues every distinct 4-deck pod with its sims and links them to one run; a retried run returns the same run and pods; an unknown deck queues nothing |
+| Pod run standings | `api/test/pod-run-store.test.ts`, `frontend/src/utils/pods.test.ts`, `frontend/src/pages/PodRun.test.tsx` | Saving a run totals jobs that already have results, `applyJob` counts each job once and skips jobs in no run, a job stays in its first run, ranking; the saved run page shows stored standings and lists every pod |
 | SimulationGrid resilience | `frontend/src/components/SimulationGrid.test.tsx` | Grid handles undefined `index`, `totalSimulations=0`, `totalSimulations=undefined` |
-| JobStatus page | `frontend/src/pages/JobStatus.test.tsx` | Renders all job states (queued, running, completed, failed, cancelled), admin controls, Run Again button |
-
-### Coverage gaps (future work)
-
-| Flow step | Gap | Priority |
-|---|---|---|
-| Worker condenser (`worker/src/condenser.ts`) | Functions tested in API condenser tests but worker's copy is separate — no worker-specific tests | Low (worker copy mirrors API) |
+| JobStatus page | `frontend/src/pages/JobStatus.test.tsx` | Renders all job states (queued, running, completed, failed, cancelled), admin controls, Run Again button, detailed logs asking for one picked game |

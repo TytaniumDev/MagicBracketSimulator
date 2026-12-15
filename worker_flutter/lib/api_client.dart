@@ -51,7 +51,10 @@ Future<String?> defaultAppCheckTokenProvider({
 /// Thin auth'd HTTP client for the MBS Next.js API.
 ///
 /// Every request attaches `Authorization: Bearer <Firebase ID token>`
-/// (refreshed by `firebase_auth` if expired). Non-2xx responses
+/// (refreshed by `firebase_auth` if expired). When the API still rejects
+/// the token (401), the client forces a token refresh and sends the
+/// request once more, so a stale cached token never costs a claim or a
+/// result report. Non-2xx responses
 /// surface the API's `error` field as the thrown message when
 /// available — the API standardizes on `{ error: string }` for failures.
 class ApiClient {
@@ -79,10 +82,12 @@ class ApiClient {
     String path,
     Map<String, dynamic> body,
   ) async {
-    final resp = await _http.post(
-      Uri.parse('$baseUrl$path'),
-      headers: await _headers(),
-      body: json.encode(body),
+    final resp = await _send(
+      (headers) => _http.post(
+        Uri.parse('$baseUrl$path'),
+        headers: headers,
+        body: json.encode(body),
+      ),
     );
     return _decode(resp, path);
   }
@@ -91,38 +96,58 @@ class ApiClient {
     String path,
     Map<String, dynamic> body,
   ) async {
-    final resp = await _http.patch(
-      Uri.parse('$baseUrl$path'),
-      headers: await _headers(),
-      body: json.encode(body),
+    final resp = await _send(
+      (headers) => _http.patch(
+        Uri.parse('$baseUrl$path'),
+        headers: headers,
+        body: json.encode(body),
+      ),
     );
     return _decode(resp, path);
   }
 
   Future<Map<String, dynamic>> getJson(String path) async {
-    final resp = await _http.get(
-      Uri.parse('$baseUrl$path'),
-      headers: await _headers(),
+    final resp = await _send(
+      (headers) => _http.get(Uri.parse('$baseUrl$path'), headers: headers),
     );
     return _decode(resp, path);
   }
 
   Future<void> delete(String path) async {
-    final resp = await _http.delete(
-      Uri.parse('$baseUrl$path'),
-      headers: await _headers(),
+    final resp = await _send(
+      (headers) => _http.delete(Uri.parse('$baseUrl$path'), headers: headers),
     );
     if (resp.statusCode < 200 || resp.statusCode >= 300) {
       _decode(resp, path);
     }
   }
 
-  Future<Map<String, String>> _headers() async {
+  /// Send [request] with the current ID token. On a 401, force a fresh
+  /// token and send it once more.
+  ///
+  /// `getIdToken()` hands back the cached token while the SDK thinks it is
+  /// still valid. On the Windows worker the API has rejected a token it
+  /// returned (MAGIC-BRACKET-WORKER-J), and the worker lost that claim. A
+  /// second 401, after a forced refresh, means the sign-in itself is gone,
+  /// and [_decode] reports it as [ApiAuthException].
+  Future<http.Response> _send(
+    Future<http.Response> Function(Map<String, String> headers) request,
+  ) async {
+    final resp = await request(await _headers());
+    if (resp.statusCode != 401) return resp;
+    AppLog.event(
+      TelemetryCategory.api,
+      'API rejected the ID token; refreshing it and retrying once',
+    );
+    return request(await _headers(forceRefreshToken: true));
+  }
+
+  Future<Map<String, String>> _headers({bool forceRefreshToken = false}) async {
     final user = _auth.currentUser;
     if (user == null) {
       throw const ApiAuthException('Not signed in');
     }
-    final token = await user.getIdToken();
+    final token = await user.getIdToken(forceRefreshToken);
     final headers = <String, String>{
       'Authorization': 'Bearer $token',
       'Content-Type': 'application/json',

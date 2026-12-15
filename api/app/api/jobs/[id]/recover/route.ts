@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { isWorkerRequest } from '@/lib/auth';
+import { isInternalRequest } from '@/lib/auth';
 import * as jobStore from '@/lib/job-store-factory';
-import { scheduleRecoveryCheck } from '@/lib/cloud-tasks';
+import { scheduleFollowUpRecoveryCheck } from '@/lib/cloud-tasks';
 import { isTerminalJobState } from '@shared/types/state-machine';
 import { errorResponse, badRequestResponse } from '@/lib/api-response';
 import * as Sentry from '@sentry/nextjs';
@@ -14,16 +14,16 @@ interface RouteParams {
  * POST /api/jobs/[id]/recover — One-shot recovery check for a job.
  *
  * Called by Cloud Tasks after a scheduled delay. Authenticates via
- * X-Worker-Secret header (same as worker requests).
+ * X-Worker-Secret header (see isInternalRequest in lib/auth.ts).
  *
  * Logic:
- * 1. If job is terminal → no-op (task should have been cancelled but wasn't)
+ * 1. If job is terminal → no-op (a follow-up check outlived its job)
  * 2. If job is still active → run recoverStaleJob
  * 3. If job is still active after recovery → reschedule in 5 min
  */
 export async function POST(request: NextRequest, { params }: RouteParams) {
   // Authenticate: accept Cloud Tasks OIDC or worker secret
-  if (!isWorkerRequest(request)) {
+  if (!isInternalRequest(request)) {
     return errorResponse('Unauthorized', 401);
   }
 
@@ -52,7 +52,7 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
 
     // If still active, reschedule for another check in 5 minutes
     if (stillActive) {
-      scheduleRecoveryCheck(id, 300).catch(err => {
+      scheduleFollowUpRecoveryCheck(id, 300).catch(err => {
         console.warn('[Recovery] Reschedule failed:', err instanceof Error ? err.message : err);
         Sentry.captureException(err, { tags: { component: 'cloud-tasks', jobId: id } });
       });

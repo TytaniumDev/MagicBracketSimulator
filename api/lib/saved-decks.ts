@@ -6,11 +6,13 @@ export interface SavedDeck {
   id: string;
   name: string;
   filename: string;
+  /** First card of the [Commander] section, or null when there is none. */
+  primaryCommander: string | null;
 }
 
+/** Local mode's saved decks folder (SAVED_DECKS_DIR, default `data/decks`). */
 function getDecksDir(): string {
-  const forgeEnginePath = process.env.FORGE_ENGINE_PATH || '../worker/forge-engine';
-  return path.resolve(forgeEnginePath, 'decks');
+  return path.resolve(process.env.SAVED_DECKS_DIR || './data/decks');
 }
 
 /**
@@ -117,6 +119,7 @@ export function listSavedDecks(): SavedDeck[] {
           id: file, // Use filename as ID
           name,
           filename: file,
+          primaryCommander: parseCommanderFromContent(content) ?? null,
         });
       } catch (err) {
         Sentry.captureException(err, { tags: { component: 'saved-decks' } });
@@ -212,6 +215,7 @@ export function saveDeck(name: string, dckContent: string): SavedDeck {
     id: filename,
     name,
     filename,
+    primaryCommander: parseCommanderFromContent(dckContent) ?? null,
   };
 }
 

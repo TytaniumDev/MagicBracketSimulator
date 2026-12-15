@@ -1,6 +1,6 @@
 /**
- * Deck summary contract tests: a rated deck lists with its win stats, and a
- * data wipe of ratings clears them.
+ * Deck summary contract tests: a rated deck lists with its win stats, taking
+ * a job back updates them, and a data wipe of ratings clears them.
  *
  * Exercises the factories so SQLite and Firestore are held to the same
  * behavior. Runs against SQLite by default, in a temp directory so it never
@@ -77,6 +77,20 @@ async function main() {
     assertEqual(applied, true, 'applied');
     assertEqual(await summaryOf(pod[0]!), { gamesPlayed: 4, wins: 4, winRate: 1 }, 'winner');
     assertEqual(await summaryOf(pod[1]!), { gamesPlayed: 4, wins: 0, winRate: 0 }, 'loser');
+  });
+
+  await test('taking a job back updates the summary', async () => {
+    const { id: jobId } = await createJob(testSeats(decks.map((d) => d.name)), 2);
+    // Each deck goes from 4 games to 6, and the first seat wins one more.
+    const withJob = (stored: (DeckRating | null)[]) =>
+      stored.map((s, i) => ({ ...s!, gamesPlayed: 6, wins: i === 0 ? 5 : 0 }));
+    const withoutJob = (stored: (DeckRating | null)[]) =>
+      stored.map((s, i) => ({ ...s!, gamesPlayed: 4, wins: i === 0 ? 4 : 0 }));
+    const store = getRatingStore();
+    assertEqual(await store.applyJob({ jobId, deckIds: pod, gameCount: 2, update: withJob }), true, 'applied');
+    assertEqual(await summaryOf(pod[0]!), { gamesPlayed: 6, wins: 5, winRate: 5 / 6 }, 'with the job');
+    assertEqual(await store.removeJob({ jobId, deckIds: pod, gameCount: 2, update: withoutJob }), true, 'removed');
+    assertEqual(await summaryOf(pod[0]!), { gamesPlayed: 4, wins: 4, winRate: 1 }, 'without the job');
   });
 
   await test('wiping ratings clears deck summaries', async () => {

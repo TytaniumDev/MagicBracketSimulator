@@ -84,26 +84,6 @@ export async function fetchWithAuth(
 }
 
 /**
- * Update a worker's max concurrent override.
- * Pass null to clear the override and revert to hardware auto-detection.
- */
-export async function updateWorkerOverride(
-  workerId: string,
-  maxConcurrentOverride: number | null
-): Promise<{ ok: boolean }> {
-  const apiBase = resolveApiBase();
-  const res = await fetchWithAuth(`${apiBase}/api/workers/${encodeURIComponent(workerId)}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ maxConcurrentOverride }),
-  });
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    throw new Error(data.error || `HTTP ${res.status}`);
-  }
-  return res.json();
-}
-
-/**
  * Create a simulation job for one 4-deck pod. Returns the new job's id.
  */
 export async function createJob(body: {
@@ -124,14 +104,14 @@ export async function createJob(body: {
 }
 
 /**
- * Save a pod run once all of its jobs are queued. Returns the run's id.
+ * Queue a pod run: the API queues one job per 4-deck pod of `deckIds` and
+ * saves them as one run. Returns the run's id and its jobs.
  */
 export async function createPodRun(body: {
   deckIds: string[];
-  jobIds: string[];
   simulations: number;
   idempotencyKey?: string;
-}): Promise<{ id: string }> {
+}): Promise<{ id: string; jobIds: string[] }> {
   const apiBase = resolveApiBase();
   const res = await fetchWithAuth(`${apiBase}/api/pod-runs`, {
     method: 'POST',
@@ -139,7 +119,7 @@ export async function createPodRun(body: {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || 'Failed to save pod run');
+    throw new Error(data.error || 'Failed to queue pod run');
   }
   return data;
 }
@@ -246,14 +226,14 @@ export async function fetchDeckLibrary(): Promise<DeckLibrary> {
 }
 
 /**
- * Exclude a deck from selection, or include it again (admin only).
- * Returns every excluded deck id.
+ * Exclude decks from selection, or include them again, in one write (admin
+ * only). Returns every excluded deck id.
  */
-export async function setDeckExcluded(deckId: string, excluded: boolean): Promise<string[]> {
+export async function setDecksExcluded(deckIds: string[], excluded: boolean): Promise<string[]> {
   const apiBase = resolveApiBase();
-  const res = await fetchWithAuth(`${apiBase}/api/decks/${encodeURIComponent(deckId)}`, {
+  const res = await fetchWithAuth(`${apiBase}/api/decks`, {
     method: 'PATCH',
-    body: JSON.stringify({ excluded }),
+    body: JSON.stringify({ deckIds, excluded }),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {

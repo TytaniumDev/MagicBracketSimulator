@@ -4,7 +4,14 @@
  * and upserts them into the deck store (SQLite or Firestore).
  * Sources from https://archidekt.com/commander-precons
  */
-import { fetchArchidektDeck } from './ingestion/archidekt';
+import {
+  fetchArchidektDeck,
+  isArchidektTransientError,
+  archidektRetryAfterMs,
+  parseRetryAfter,
+  ArchidektHttpError,
+} from './ingestion/archidekt';
+import { withRetry, type RetryOptions } from './retry';
 import { toDck } from './ingestion/to-dck';
 import { slugify } from './saved-decks';
 import { parseCommanderFromContent } from './saved-decks';
@@ -16,13 +23,18 @@ const ARCHIDEKT_LIST_URL = 'https://archidekt.com/api/decks/v3/';
 const ARCHIDEKT_OWNER = 'Archidekt_Precons';
 const PAGE_SIZE = 100;
 const RATE_LIMIT_MS = 3000;
-
 /**
- * Precons released before March of the Machine Commander (April 2023) are
- * left out: precons got noticeably stronger from that set on, and fewer
- * decks keeps a full gauntlet of comparisons reasonable.
+ * When Archidekt answers with 429 or drops the connection, wait 15s, then 30s,
+ * or longer if its Retry-After header asks for more (never more than a minute
+ * per wait).
  */
-export const PRECON_CUTOFF_DATE = '2023-04-01';
+const ARCHIDEKT_RETRY: RetryOptions = {
+  maxAttempts: 3,
+  delayMs: 15_000,
+  backoffMultiplier: 2,
+  retryAfterMs: archidektRetryAfterMs,
+  maxDelayMs: 60_000,
+};
 
 interface ArchidektListDeck {
   id: number;
@@ -49,30 +61,55 @@ export interface SyncResult {
 
 /**
  * Paginate through the Archidekt v3 list endpoint to get all precons.
+ * Each page waits pageDelayMs after the last, and a page that Archidekt
+ * rate-limits, or whose connection drops, is retried with backoff.
  */
-export async function fetchArchidektPreconList(): Promise<ArchidektListDeck[]> {
+export async function fetchArchidektPreconList(
+  retry: RetryOptions = ARCHIDEKT_RETRY,
+  pageDelayMs: number = RATE_LIMIT_MS,
+): Promise<ArchidektListDeck[]> {
   const allDecks: ArchidektListDeck[] = [];
   let url: string | null = `${ARCHIDEKT_LIST_URL}?ownerUsername=${ARCHIDEKT_OWNER}&ownerexact=true&pageSize=${PAGE_SIZE}`;
 
   while (url) {
-    const response = await fetch(url, {
-      headers: { 'Accept': 'application/json' },
-    });
-
-    if (!response.ok) {
-      throw new Error(`Failed to fetch Archidekt precon list: ${response.status} ${response.statusText}`);
-    }
-
-    const data: ArchidektListResponse = await response.json();
+    const pageUrl: string = url;
+    const data = await withRetry(
+      () => fetchPreconListPage(pageUrl),
+      retry,
+      'Archidekt rate limit or dropped connection on precon list',
+      isArchidektTransientError,
+    );
     allDecks.push(...data.results);
-    url = data.next;
+    // Archidekt's `next` link is http://, which 301-redirects to https://.
+    // Following it as-is sends two requests per page, so go straight to https.
+    url = data.next ? toHttps(data.next) : null;
 
     if (url) {
-      await sleep(RATE_LIMIT_MS);
+      await sleep(pageDelayMs);
     }
   }
 
   return allDecks;
+}
+
+async function fetchPreconListPage(url: string): Promise<ArchidektListResponse> {
+  const response = await fetch(url, {
+    headers: { 'Accept': 'application/json' },
+  });
+
+  if (!response.ok) {
+    throw new ArchidektHttpError(
+      `Failed to fetch Archidekt precon list: ${response.status} ${response.statusText}`,
+      response.status,
+      parseRetryAfter(response.headers.get('Retry-After')),
+    );
+  }
+
+  return response.json();
+}
+
+function toHttps(url: string): string {
+  return url.replace(/^http:\/\//i, 'https://');
 }
 
 /**
@@ -112,11 +149,6 @@ export function archidektColorsToIdentity(colors: Record<string, number>): strin
  */
 export function preconReleaseDate(deck: { createdAt: string }): string {
   return deck.createdAt.slice(0, 10);
-}
-
-/** True for precons released on or after PRECON_CUTOFF_DATE. */
-export function isAfterPreconCutoff(deck: { createdAt: string }): boolean {
-  return preconReleaseDate(deck) >= PRECON_CUTOFF_DATE;
 }
 
 /**
@@ -165,15 +197,14 @@ export async function syncPrecons(): Promise<SyncResult> {
       dedupedByName.set(name, deck);
     }
   }
-  const allArchidektDecks = [...dedupedByName.values()];
-  const archidektDecks = allArchidektDecks.filter(isAfterPreconCutoff);
+  const archidektDecks = [...dedupedByName.values()];
 
   const idDupes = rawArchidektDecks.length - dedupedById.size;
   const nameDupes = dedupedById.size - dedupedByName.size;
   if (idDupes > 0 || nameDupes > 0) {
     console.log(`[PreconSync] Deduplicated ${rawArchidektDecks.length} → ${archidektDecks.length} (${idDupes} duplicate IDs, ${nameDupes} reprint names)`);
   }
-  console.log(`[PreconSync] Found ${allArchidektDecks.length} precons on Archidekt, ${archidektDecks.length} released since ${PRECON_CUTOFF_DATE}`);
+  console.log(`[PreconSync] Found ${archidektDecks.length} precons on Archidekt`);
 
   // 2. Load existing precons from store (indexed by archidektId)
   const existingByArchidektId = new Map<number, { id: string; archidektUpdatedAt: string | null; releasedAt: string | null }>();
@@ -262,7 +293,7 @@ export async function syncPrecons(): Promise<SyncResult> {
       const task = (async () => {
         try {
           // Fetch full deck from Archidekt
-          const parsedDeck = await fetchArchidektDeck(String(adeck.id));
+          const parsedDeck = await fetchPreconDeck(adeck.id);
           const dck = toDck(parsedDeck);
           const primaryCommander = parseCommanderFromContent(dck) ?? (parsedDeck.commanders[0]?.name || null);
           const link = `https://archidekt.com/decks/${adeck.id}`;
@@ -342,11 +373,9 @@ export async function syncPrecons(): Promise<SyncResult> {
     }
   }
 
-  // 4. Remove orphaned precons (legacy hand-imported, wrongly synced, or
-  // released before the cutoff). The completeness check uses the full
-  // Archidekt list, since the cutoff alone can remove most existing precons.
+  // 4. Remove orphaned precons (legacy hand-imported or wrongly synced)
   const orphanIds = [...allExistingPreconIds].filter((id) => !keepPreconIds.has(id));
-  if (orphanIds.length > 0 && allArchidektDecks.length >= allExistingPreconIds.size * 0.5) {
+  if (orphanIds.length > 0 && archidektDecks.length >= allExistingPreconIds.size * 0.5) {
     console.log(`[PreconSync] Removing ${orphanIds.length} orphaned precons...`);
     if (USE_FIRESTORE) {
       try {
@@ -379,7 +408,7 @@ export async function syncPrecons(): Promise<SyncResult> {
       }
     }
   } else if (orphanIds.length > 0) {
-    console.warn(`[PreconSync] Skipping orphan deletion: got ${allArchidektDecks.length} decks but have ${allExistingPreconIds.size} existing — sync may be incomplete`);
+    console.warn(`[PreconSync] Skipping orphan deletion: got ${archidektDecks.length} decks but have ${allExistingPreconIds.size} existing — sync may be incomplete`);
   }
 
   console.log(`[PreconSync] Sync complete: ${result.added} added, ${result.updated} updated, ${result.unchanged} unchanged, ${result.removed} removed, ${result.errors.length} errors`);
@@ -401,6 +430,16 @@ export async function syncPrecons(): Promise<SyncResult> {
   }
 
   return result;
+}
+
+/** Fetch one precon, retrying a rate limit or a dropped connection. */
+export function fetchPreconDeck(archidektId: number, retry: RetryOptions = ARCHIDEKT_RETRY) {
+  return withRetry(
+    () => fetchArchidektDeck(String(archidektId)),
+    retry,
+    `Archidekt rate limit or dropped connection on deck ${archidektId}`,
+    isArchidektTransientError,
+  );
 }
 
 function sleep(ms: number): Promise<void> {

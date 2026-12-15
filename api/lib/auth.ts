@@ -5,6 +5,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { isLocalMode } from './env';
 import { getFirebaseAdminApp } from './firebase-admin-app';
 import { isInAllowedUsers } from './allowed-users';
+import { mirrorApprovedUser } from './approved-users-mirror';
 
 // Local mode: skip Firebase Auth entirely when GOOGLE_CLOUD_PROJECT is not set
 const IS_LOCAL_MODE = isLocalMode();
@@ -154,6 +155,8 @@ export async function verifyAllowedUser(req: NextRequest): Promise<AuthUser> {
     if (!(await isAllowedAccount(decoded.uid, decoded.email))) {
       throw new Error('User not in allowlist');
     }
+    // Lets the Realtime Database rules see this account as approved.
+    await mirrorApprovedUser(decoded.uid);
 
     return {
       uid: decoded.uid,
@@ -218,10 +221,13 @@ export function forbiddenResponse(message: string = 'Forbidden'): Response {
 }
 
 /**
- * Check if request is from worker (X-Worker-Secret header matches WORKER_SECRET env)
- * Used for PATCH/GET jobs by worker and misc-runner
+ * True when the request carries the shared WORKER_SECRET in `X-Worker-Secret`.
+ * Only internal callers send it: Cloud Tasks (job recovery checks) and Cloud
+ * Scheduler (stale sweep, precon sync). The names predate the desktop worker,
+ * which signs in as its user instead; they stay because the deployed secret
+ * and scheduler jobs use them.
  */
-export function isWorkerRequest(req: NextRequest): boolean {
+export function isInternalRequest(req: NextRequest): boolean {
   const secret = req.headers.get('X-Worker-Secret');
   const expected = process.env.WORKER_SECRET;
 

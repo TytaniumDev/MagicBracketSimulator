@@ -8,12 +8,20 @@ import '../api_client.dart';
 import '../app_log.dart';
 import '../config.dart';
 import '../models/sim.dart';
+import '../system/idle_monitor.dart';
+import '../system/sleep_guard.dart';
+import '../system/system_stats.dart';
 import '../telemetry.dart';
+import 'access_check.dart';
+import 'adaptive_capacity.dart';
+import 'capacity_autopilot.dart';
+import 'coverage_requester.dart';
 import 'job_loader.dart';
 import 'log_uploader.dart';
 import 'sim_api.dart';
 import 'sim_lease_keeper.dart';
 import 'sim_runner.dart';
+import 'sleep_coordinator.dart';
 import 'worker_presence.dart';
 
 /// Worker lifecycle state observable from the UI.
@@ -23,6 +31,8 @@ class EngineState {
     required this.activeSims,
     required this.lastError,
     required this.completedCount,
+    this.capacity = 0,
+    this.pausedForSleep = false,
   });
 
   final bool running;
@@ -30,23 +40,36 @@ class EngineState {
   final String? lastError;
   final int completedCount;
 
+  /// How many sims the engine runs at once right now: the Max parallel
+  /// sims setting, or in Auto mode the adaptive target.
+  final int capacity;
+
+  /// The computer is due to sleep: the engine takes no new sims and lets
+  /// the running ones finish (see [SleepCoordinator]).
+  final bool pausedForSleep;
+
   EngineState copyWith({
     bool? running,
     List<SimDoc>? activeSims,
     String? lastError,
     int? completedCount,
+    int? capacity,
+    bool? pausedForSleep,
   }) => EngineState(
     running: running ?? this.running,
     activeSims: activeSims ?? this.activeSims,
     lastError: lastError ?? this.lastError,
     completedCount: completedCount ?? this.completedCount,
+    capacity: capacity ?? this.capacity,
+    pausedForSleep: pausedForSleep ?? this.pausedForSleep,
   );
 
-  static EngineState initial() => EngineState(
+  static EngineState initial({int capacity = 0}) => EngineState(
     running: false,
     activeSims: const [],
     lastError: null,
     completedCount: 0,
+    capacity: capacity,
   );
 }
 
@@ -56,10 +79,15 @@ class EngineState {
 ///   - the WorkerPresence (Realtime Database entry listing this worker as
 ///     online in the web UI)
 ///   - the SimApi (claims, lease extensions and results, all through the
-///     API like the Docker worker)
+///     API)
 ///   - one SimLeaseKeeper per running sim, which also delivers cancellation
 ///   - the SimRunner (Java child process spawning)
-///   - a counter on `config.maxCapacity` to bound concurrency
+///   - the CoverageRequester, which asks for an auto-coverage job when a
+///     claim finds no work
+///   - a counter on [capacity] to bound concurrency, and in Auto mode the
+///     CapacityAutopilot that moves it with live CPU and free RAM
+///   - the SleepCoordinator, which keeps the computer awake while sims run
+///     and pauses claiming once the computer is due to sleep
 ///
 /// Lifecycle: [start] kicks everything off. [stop] cancels active sims and
 /// drains. [stateStream] exposes a snapshot of what's running for the UI.
@@ -70,8 +98,18 @@ class WorkerEngine {
     required PresenceSink presenceSink,
     SimRunner? runnerOverride,
     ApiClient? apiClient,
+    SystemStats? systemStats,
+    SleepGuard? sleepGuard,
+    IdleMonitor? idleMonitor,
     this.leaseInterval = const Duration(seconds: 60),
-  }) : _runner =
+    this.coverageInterval = const Duration(minutes: 5),
+    this.autoCapacityInterval = const Duration(seconds: 5),
+    this.autoCapacitySettle = const Duration(seconds: 10),
+    this.sleepCheckInterval = const Duration(seconds: 30),
+  }) : _systemStats = systemStats ?? SystemStats.forPlatform(),
+       _sleepGuard = sleepGuard ?? SleepGuard.forPlatform(),
+       _idleMonitor = idleMonitor ?? IdleMonitor.forPlatform(),
+       _runner =
            runnerOverride ??
            SimRunner(javaPath: config.javaPath, forgePath: config.forgePath),
        _presence = WorkerPresence(
@@ -86,9 +124,29 @@ class WorkerEngine {
 
   /// How often each running sim's lease is extended.
   final Duration leaseInterval;
+
+  /// The least time between coverage asks that create nothing, and how
+  /// often an idle engine re-checks for work. The PENDING listener only
+  /// fires when sims change, so without this tick an idle worker would
+  /// never ask again once the current coverage job finishes.
+  final Duration coverageInterval;
+
+  /// How often Auto mode reads CPU and RAM.
+  final Duration autoCapacityInterval;
+
+  /// Least time between Auto mode raises ([AdaptiveCapacity.settle]).
+  final Duration autoCapacitySettle;
+
+  /// How often the engine checks whether the computer is due to sleep.
+  final Duration sleepCheckInterval;
+
+  final SystemStats _systemStats;
+  final SleepGuard _sleepGuard;
+  final IdleMonitor _idleMonitor;
   final SimRunner _runner;
   final WorkerPresence _presence;
   final ApiClient _api;
+  late final AccessCheck _accessCheck = AccessCheck(api: _api);
   late final SimApi _simApi = SimApi(
     api: _api,
     workerId: config.workerId,
@@ -99,25 +157,47 @@ class WorkerEngine {
     api: _api,
     decksPath: config.decksPath,
   );
+  late final CoverageRequester _coverage = CoverageRequester(
+    api: _api,
+    minInterval: coverageInterval,
+  );
+  late final SleepCoordinator _sleep = SleepCoordinator(
+    guard: _sleepGuard,
+    idle: _idleMonitor,
+    keepAwake: () => config.keepAwake,
+    activeSims: () => _semaphoreActive,
+    onPausedChanged: _sleepPauseChanged,
+    interval: sleepCheckInterval,
+  );
 
-  final _stateSubject = BehaviorSubject<EngineState>.seeded(
-    EngineState.initial(),
+  late final _stateSubject = BehaviorSubject<EngineState>.seeded(
+    EngineState.initial(capacity: capacity),
   );
   Stream<EngineState> get stateStream => _stateSubject.stream;
   EngineState get currentState => _stateSubject.value;
 
   StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _pendingSub;
+  Timer? _idleTick;
 
   /// Holds per-sim cancellation completers, so [stop] or a cancelled lease
   /// can ask the corresponding sim runner to terminate.
   final Map<String, Completer<void>> _cancelByComposite = {};
 
-  /// Cap concurrent sims at config.maxCapacity. We use a simple counter
+  /// Cap concurrent sims at [capacity]. We use a simple counter
   /// (not a wait queue) because new work arrives via the Firestore listener,
   /// so we don't need to block in-process — we just decline to claim when at
   /// capacity and let the next listener tick re-evaluate.
   int _semaphoreActive = 0;
-  int get _semaphoreCapacity => config.maxCapacity;
+
+  /// Runs Auto mode while the engine runs with `config.autoCapacity` on.
+  CapacityAutopilot? _autopilot;
+
+  /// How many sims to run at once: the adaptive target in Auto mode,
+  /// otherwise `config.maxCapacity`.
+  int get capacity => config.autoCapacity
+      ? (_autopilot?.target ??
+            config.maxCapacity.clamp(1, config.capacityLimit))
+      : config.maxCapacity;
 
   bool _stopped = false;
 
@@ -125,9 +205,24 @@ class WorkerEngine {
     if (_stateSubject.value.running) return;
     _stopped = false;
     _emit(currentState.copyWith(running: true, lastError: null));
+    if (config.autoCapacity) _startAutopilot();
+    await _sleep.start();
 
+    // Presence writes need `approved/{uid}`, which the API writes on this
+    // call, so ask before the first write. An unapproved account stays out
+    // of presence; claims would be refused anyway.
+    final access = await _accessCheck.run();
+    if (access == AccessStatus.notApproved) {
+      _emit(
+        currentState.copyWith(
+          lastError:
+              'This account is not approved yet. Request access in '
+              'the web app.',
+        ),
+      );
+    }
     try {
-      await _presence.start();
+      if (access != AccessStatus.notApproved) await _presence.start();
     } catch (e, st) {
       _emit(currentState.copyWith(lastError: 'presence: $e'));
       await Telemetry.captureError(
@@ -181,12 +276,18 @@ class WorkerEngine {
         extra: {'phase': 'pending_listener_setup'},
       );
     }
+
+    _idleTick = Timer.periodic(coverageInterval, (_) => _tryClaimLoop());
   }
 
   Future<void> stop() async {
     _stopped = true;
     await _pendingSub?.cancel();
     _pendingSub = null;
+    _idleTick?.cancel();
+    _idleTick = null;
+    _stopAutopilot();
+    await _sleep.stop();
     // Signal any running sims to terminate.
     for (final c in _cancelByComposite.values) {
       if (!c.isCompleted) c.complete();
@@ -202,7 +303,59 @@ class WorkerEngine {
   /// no new claims happen until the active count drops below it.
   Future<void> setMaxCapacity(int n) async {
     await config.setCapacity(n);
-    _presence.capacity = n;
+    _capacityChanged();
+  }
+
+  /// Turn Auto mode on or off. Persists the choice; while the engine runs,
+  /// Auto mode starts from the Max parallel sims setting and adapts from
+  /// there, and turning it off goes back to that setting.
+  Future<void> setAutoCapacity(bool on) async {
+    await config.setAutoCapacity(on);
+    if (on && currentState.running) {
+      _startAutopilot();
+    } else {
+      _stopAutopilot();
+    }
+    _capacityChanged();
+  }
+
+  /// Turn Keep computer awake on or off. Persists the choice. Either way
+  /// the computer is held awake only while sims run. On, claiming never
+  /// pauses for sleep; off, it pauses once the computer is due to sleep.
+  Future<void> setKeepAwake(bool on) async {
+    await config.setKeepAwake(on);
+    if (currentState.running) unawaited(_sleep.update());
+  }
+
+  void _sleepPauseChanged(bool paused) {
+    _emit(currentState.copyWith(pausedForSleep: paused));
+    if (!paused && currentState.running) unawaited(_tryClaimLoop());
+  }
+
+  void _startAutopilot() {
+    if (_autopilot != null) return;
+    _autopilot = CapacityAutopilot(
+      stats: _systemStats,
+      controller: AdaptiveCapacity(
+        limit: config.capacityLimit,
+        start: config.maxCapacity,
+        settle: autoCapacitySettle,
+      ),
+      activeSims: () => _semaphoreActive,
+      onTarget: (_) => _capacityChanged(),
+      interval: autoCapacityInterval,
+    )..start();
+  }
+
+  void _stopAutopilot() {
+    _autopilot?.stop();
+    _autopilot = null;
+  }
+
+  /// Advertise the new [capacity], show it, and claim up to it.
+  void _capacityChanged() {
+    _presence.capacity = capacity;
+    _emit(currentState.copyWith(capacity: capacity));
     if (currentState.running) unawaited(_tryClaimLoop());
   }
 
@@ -237,9 +390,10 @@ class WorkerEngine {
   }
 
   /// Claim and start sims until we hit capacity or a claim returns
-  /// NoneAvailable. Only called from [_tryClaimLoop].
+  /// NoneAvailable and no coverage job was created. Only called from
+  /// [_tryClaimLoop].
   Future<void> _claimUntilFullOrEmpty() async {
-    while (_semaphoreActive < _semaphoreCapacity && !_stopped) {
+    while (_semaphoreActive < capacity && !_stopped && !_sleep.paused) {
       final ClaimResult result;
       try {
         result = await _simApi.claim();
@@ -262,7 +416,9 @@ class WorkerEngine {
             TelemetryCategory.engineRuntime,
             'claim: none available',
           );
-          return;
+          // Nothing queued: ask for a coverage job, and claim its sims
+          // straight away if one was created.
+          if (!await _coverage.maybeRequest()) return;
         case ClaimSucceeded(:final sim):
           AppLog.event(
             TelemetryCategory.engineRuntime,
@@ -281,6 +437,8 @@ class WorkerEngine {
     final cancelCompleter = Completer<void>();
     _cancelByComposite[sim.compositeId] = cancelCompleter;
     _publishActiveSims();
+    // Keep the computer awake until this sim is done.
+    unawaited(_sleep.syncHold());
 
     // Hold the lease while the sim runs. When the API says the job was
     // cancelled, or another worker took the sim over, stop the sim.
@@ -402,6 +560,8 @@ class WorkerEngine {
       _semaphoreActive--;
       _cancelByComposite.remove(sim.compositeId);
       _publishActiveSims();
+      // Release the computer once the last sim is done.
+      unawaited(_sleep.syncHold());
       // Try to pick up more work immediately.
       unawaited(_tryClaimLoop());
     }

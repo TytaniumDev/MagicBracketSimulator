@@ -47,10 +47,24 @@ function getTaskName(jobId: string): string {
 }
 
 /**
- * Schedule a recovery check for a job after a delay.
- * If the job completes before the task fires, call cancelRecoveryCheck to delete it.
+ * Schedule a job's first recovery check, named after the job so
+ * cancelRecoveryCheck can delete it when the job ends. A second schedule
+ * for the same job is a no-op (ALREADY_EXISTS).
  */
-export async function scheduleRecoveryCheck(jobId: string, delaySeconds = 600): Promise<void> {
+export function scheduleRecoveryCheck(jobId: string, delaySeconds = 600): Promise<void> {
+  return createRecoveryTask(jobId, delaySeconds, getTaskName(jobId));
+}
+
+/**
+ * Schedule another check from inside a running one. Unnamed, because Cloud
+ * Tasks refuses to reuse the running task's name for about an hour; if the
+ * job ends first, the check finds it terminal and does nothing.
+ */
+export function scheduleFollowUpRecoveryCheck(jobId: string, delaySeconds: number): Promise<void> {
+  return createRecoveryTask(jobId, delaySeconds);
+}
+
+async function createRecoveryTask(jobId: string, delaySeconds: number, name?: string): Promise<void> {
   const client = getClient();
   if (!client) return;
 
@@ -66,7 +80,7 @@ export async function scheduleRecoveryCheck(jobId: string, delaySeconds = 600): 
     await client.createTask({
       parent: queuePath,
       task: {
-        name: getTaskName(jobId),
+        ...(name && { name }),
         scheduleTime: {
           seconds: Math.floor(scheduleTime.getTime() / 1000),
           nanos: 0,
@@ -94,7 +108,9 @@ export async function scheduleRecoveryCheck(jobId: string, delaySeconds = 600): 
 }
 
 /**
- * Cancel a scheduled recovery task (called when a job reaches terminal state).
+ * Delete a job's first recovery check (called when the job reaches a
+ * terminal state). Needs roles/cloudtasks.taskDeleter on the API's service
+ * account (docs/MODE_SETUP.md).
  */
 export async function cancelRecoveryCheck(jobId: string): Promise<void> {
   const client = getClient();

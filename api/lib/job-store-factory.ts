@@ -10,6 +10,8 @@ import { cancelRecoveryCheck } from './cloud-tasks';
 import { isSimLeaseExpired, type ClaimOptions, type SimLeaseStatus } from './sim-lease';
 import * as Sentry from '@sentry/nextjs';
 import { createLogger } from './logger';
+import type { GameCardSummary } from './card-impact/parse';
+import { missingGames, reportedGameCount } from './job-utils';
 
 import { USE_FIRESTORE, isGcpMode } from './env';
 
@@ -148,20 +150,20 @@ export async function setNeedsAggregation(id: string, value: boolean): Promise<v
   (await sqliteStore()).setNeedsAggregation(id, value);
 }
 
-export async function setJobCompleted(id: string, dockerRunDurationsMs?: number[]): Promise<void> {
+export async function setJobCompleted(id: string): Promise<void> {
   if (USE_FIRESTORE) {
-    await firestoreStore.setJobCompleted(id, dockerRunDurationsMs);
+    await firestoreStore.setJobCompleted(id);
     return;
   }
-  (await sqliteStore()).setJobCompleted(id, { dockerRunDurationsMs });
+  (await sqliteStore()).setJobCompleted(id);
 }
 
-export async function setJobFailed(id: string, errorMessage: string, dockerRunDurationsMs?: number[]): Promise<void> {
+export async function setJobFailed(id: string, errorMessage: string): Promise<void> {
   if (USE_FIRESTORE) {
     await firestoreStore.setJobFailed(id, errorMessage);
     return;
   }
-  (await sqliteStore()).setJobFailed(id, errorMessage, { dockerRunDurationsMs });
+  (await sqliteStore()).setJobFailed(id, errorMessage);
 }
 
 export async function setJobResults(jobId: string, results: JobResults): Promise<void> {
@@ -285,19 +287,26 @@ export async function deleteSimulations(jobId: string): Promise<void> {
 }
 
 /**
- * Atomically increment the completed simulation counter.
- * Returns the updated counter values. GCP mode only (uses Firestore FieldValue.increment).
- * In local mode, falls back to counting simulation statuses.
+ * Count one more finished sim and the [games] it reported, so job progress
+ * shows games actually played. Returns the updated sim counter values.
+ * GCP mode increments Firestore counters atomically; local mode recounts
+ * from the simulation statuses.
  */
 export async function incrementCompletedSimCount(
   jobId: string,
+  games: number,
 ): Promise<{ completedSimCount: number; totalSimCount: number }> {
   if (USE_FIRESTORE) {
-    return firestoreStore.incrementCompletedSimCount(jobId);
+    return firestoreStore.incrementCompletedSimCount(jobId, games);
   }
   // Local mode fallback: count from simulation statuses
-  const sims = (await sqliteStore()).getSimulationStatuses(jobId);
+  const store = await sqliteStore();
+  const sims = store.getSimulationStatuses(jobId);
   const completedSimCount = sims.filter(s => s.state === 'COMPLETED' || s.state === 'CANCELLED').length;
+  const gamesCompleted = sims
+    .filter(s => s.state === 'COMPLETED')
+    .reduce((sum, s) => sum + reportedGameCount(s), 0);
+  store.setGamesCompleted(jobId, gamesCompleted);
   return { completedSimCount, totalSimCount: sims.length };
 }
 
@@ -566,9 +575,27 @@ export function deriveJobStatus(simulations: SimulationStatus[]): JobStatus | nu
 /**
  * Aggregate results when all simulations are COMPLETED or CANCELLED.
  * FAILED sims are NOT considered terminal — they will be retried by the scanner.
- * Reads incrementally uploaded raw logs, runs ingestion (condense + structure),
+ * Walks the incrementally uploaded raw logs once to build the game index,
+ * results, rating counters and card counters,
  * and sets the job to COMPLETED or CANCELLED.
  */
+/**
+ * Report to Sentry when a job's logs hold fewer games than its completed
+ * sims should have played (a worker running too few games per sim, or a
+ * log that never reached storage). The job still aggregates what it has.
+ */
+function reportMissingGames(jobId: string, sims: SimulationStatus[], gamesFound: number): void {
+  const completedSims = sims.filter((s) => s.state === 'COMPLETED').length;
+  const missing = missingGames(completedSims, gamesFound);
+  if (missing === 0) return;
+  log.warn('Job logs are missing games', { jobId, completedSims, gamesFound, missing });
+  Sentry.captureMessage('Job logs are missing games', {
+    level: 'warning',
+    tags: { component: 'aggregation-game-count', jobId },
+    extra: { completedSims, gamesFound, missing },
+  });
+}
+
 export async function aggregateJobResults(jobId: string): Promise<void> {
   const sims = await getSimulationStatuses(jobId);
   if (sims.length === 0) return;
@@ -584,24 +611,21 @@ export async function aggregateJobResults(jobId: string): Promise<void> {
   // Mark that aggregation is in progress — recovery can detect and retry if this crashes
   await setNeedsAggregation(jobId, true);
 
-  // Read raw logs uploaded incrementally by workers
-  const { getRawLogs, ingestLogs, getStructuredLogs } = await import('./log-store');
-  const rawLogs = await getRawLogs(jobId);
-
+  // Walk the raw logs uploaded by workers once, a few files at a time: index
+  // each game (where its log is, who won) and parse its card signals.
+  const { buildGameIndex, saveGameIndex } = await import('./log-store');
+  const { parseGameCards } = await import('./card-impact/parse');
   const deckNames = job.seats.map((s) => s.name);
-  if (rawLogs && rawLogs.length > 0) {
-    const { resolveJobDecks } = await import('./job-decks');
-    const deckLists = (await resolveJobDecks(job))?.map((d) => d.dck);
-    await ingestLogs(jobId, rawLogs, deckNames, deckLists);
-  }
+  const deckIds = job.seats.map((s) => s.deckId);
+  const cardGames: GameCardSummary[] = [];
+  const gameIndex = await buildGameIndex(jobId, deckNames, (game) => cardGames.push(parseGameCards(game)));
+  reportMissingGames(jobId, sims, gameIndex?.games.length ?? 0);
 
-  // Load structured games for results computation and per-deck win stats
-  const structuredData = await getStructuredLogs(jobId);
+  if (gameIndex) {
+    await saveGameIndex(jobId, gameIndex);
 
-  // Compute aggregated results from structured games
-  if (structuredData?.games?.length) {
     const { computeJobResults } = await import('./job-results');
-    const results = computeJobResults(structuredData.games, deckNames);
+    const results = computeJobResults(gameIndex.games, deckNames);
     await setJobResults(jobId, results);
 
     // Copy the results up to the job's pod run, if it's in one. The store
@@ -611,23 +635,17 @@ export async function aggregateJobResults(jobId: string): Promise<void> {
       log.error('Pod run standings update failed (non-fatal)', { jobId, error: err instanceof Error ? err.message : String(err) });
       Sentry.captureException(err, { tags: { component: 'pod-run-standings', jobId } });
     });
-  }
 
-  const deckIds = job.seats.map((s) => s.deckId);
-
-  // Update per-deck win/game counters
-  if (structuredData?.games?.length) {
+    // Update per-deck win/game counters
     const { processJobForRatings } = await import('./trueskill-service');
-    processJobForRatings(jobId, job.seats, structuredData.games).catch((err) => {
+    processJobForRatings(jobId, job.seats, gameIndex.games).catch((err) => {
       log.error('Rating stats update failed (non-fatal)', { jobId, error: err instanceof Error ? err.message : String(err) });
       Sentry.captureException(err, { tags: { component: 'rating-stats', jobId } });
     });
-  }
 
-  // Update per-deck card impact counters from the same raw logs (no extra reads)
-  if (rawLogs && rawLogs.length > 0) {
-    const { processJobForCardStats } = await import('./card-impact/service');
-    processJobForCardStats(jobId, deckIds, deckNames, rawLogs).catch((err) => {
+    // Update per-deck card impact counters from the card signals parsed above
+    const { processJobsForCardStats } = await import('./card-impact/service');
+    processJobsForCardStats([{ jobId, deckIds, deckNames, games: cardGames }]).catch((err) => {
       log.error('Card stats update failed (non-fatal)', { jobId, error: err instanceof Error ? err.message : String(err) });
       Sentry.captureException(err, { tags: { component: 'card-stats', jobId } });
     });

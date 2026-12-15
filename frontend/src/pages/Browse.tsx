@@ -5,14 +5,12 @@ import type { Timestamp } from 'firebase/firestore';
 import { db } from '../firebase';
 import { getApiBase, fetchWithAuth, deleteJobs } from '../api';
 import { useAuth } from '../contexts/AuthContext';
-import { WorkerStatusBanner } from '../components/WorkerStatusBanner';
 import { Spinner } from '../components/Spinner';
 import { StatusBadge } from '../components/StatusBadge';
-import { useWorkerStatus } from '../hooks/useWorkerStatus';
 import { RecentPodRuns } from '../components/RecentPodRuns';
 import { formatRelativeDate } from '../utils/format';
 import type { JobSeat, JobStatus, JobSummary } from '@shared/types/job';
-import { GAMES_PER_CONTAINER, seatNames } from '@shared/types/job';
+import { seatNames } from '@shared/types/job';
 import { reportHandledError } from '../errorReporting';
 
 function formatDurationMs(ms: number): string {
@@ -40,11 +38,8 @@ function firestoreDocToJobSummary(id: string, data: Record<string, unknown>): Jo
     }
   }
 
-  const completedSimCount = data.completedSimCount as number | undefined;
-  const gamesCompleted =
-    completedSimCount !== undefined
-      ? completedSimCount * GAMES_PER_CONTAINER
-      : ((data.gamesCompleted as number | undefined) ?? 0);
+  // Games finished sims reported, set from the logs once aggregated
+  const gamesCompleted = (data.gamesCompleted as number | undefined) ?? 0;
 
   return {
     id,
@@ -59,7 +54,6 @@ function firestoreDocToJobSummary(id: string, data: Record<string, unknown>): Jo
     errorMessage: data.errorMessage as string | undefined,
     startedAt: startedAt ? startedAt.toDate().toISOString() : undefined,
     completedAt: completedAt ? completedAt.toDate().toISOString() : undefined,
-    dockerRunDurationsMs: data.dockerRunDurationsMs as number[] | undefined,
   };
 }
 
@@ -120,7 +114,6 @@ export default function Browse() {
   };
 
   const apiBase = getApiBase();
-  const { workers, queueDepth, isLoading: workersLoading, refresh: refreshWorkers } = useWorkerStatus(!!isAllowed);
 
   // GCP mode: Firestore onSnapshot for real-time job list
   useEffect(() => {
@@ -278,11 +271,6 @@ export default function Browse() {
             </p>
           )}
         </div>
-      )}
-
-      {/* Worker Status Banner — only for users who can submit */}
-      {isAllowed && (
-        <WorkerStatusBanner workers={workers} queueDepth={queueDepth} isLoading={workersLoading} onRefresh={refreshWorkers} userEmail={user?.email} />
       )}
 
       <RecentPodRuns />

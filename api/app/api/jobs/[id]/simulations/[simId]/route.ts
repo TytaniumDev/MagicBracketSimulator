@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { unauthorizedResponse } from '@/lib/auth';
-import { isWorkerOrAllowlistedUser } from '@/lib/worker-auth';
+import { verifyAllowedUser, unauthorizedResponse } from '@/lib/auth';
 import * as jobStore from '@/lib/job-store-factory';
 import { parseBody, updateSimulationSchema } from '@/lib/validation';
 import { canSimTransition, isTerminalSimState } from '@shared/types/state-machine';
 import * as Sentry from '@sentry/nextjs';
 import { createLogger } from '@/lib/logger';
 import { errorResponse, badRequestResponse } from '@/lib/api-response';
+import { reportedGameCount } from '@/lib/job-utils';
 
 const log = createLogger('SimPatch');
 
@@ -23,12 +23,14 @@ interface RouteParams {
  * (its lease ran out and another worker took it over), the update is
  * dropped with { updated: false, reason: 'not_owner' }.
  *
- * Auth: X-Worker-Secret (Docker worker) or an allowlisted user's Firebase ID
- * token (desktop worker).
+ * Auth: an allowed user's Firebase ID token (the desktop worker signs in
+ * as its owner).
  */
 export async function PATCH(request: NextRequest, { params }: RouteParams) {
-  if (!(await isWorkerOrAllowlistedUser(request))) {
-    return unauthorizedResponse('Worker authentication required');
+  try {
+    await verifyAllowedUser(request);
+  } catch {
+    return unauthorizedResponse();
   }
 
   try {
@@ -111,7 +113,8 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
     // Check if all sims are done → trigger aggregation.
     // Uses atomic counter (O(1)) instead of full sim subcollection scan (O(N)).
     if (transitioned && (state === 'COMPLETED' || state === 'CANCELLED')) {
-      const { completedSimCount, totalSimCount } = await jobStore.incrementCompletedSimCount(id);
+      const games = state === 'COMPLETED' ? reportedGameCount({ winner, winners }) : 0;
+      const { completedSimCount, totalSimCount } = await jobStore.incrementCompletedSimCount(id, games);
 
       if (completedSimCount >= totalSimCount && totalSimCount > 0) {
         // Set flag before fire-and-forget aggregation

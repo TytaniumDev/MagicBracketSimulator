@@ -3,7 +3,7 @@
  * Run with: npx tsx lib/validation.test.ts
  */
 
-import { createJobSchema, createPodRunSchema, updateSimulationSchema, updateJobSchema, parseBody } from './validation';
+import { createJobSchema, createPodRunSchema, updateSimulationSchema, parseBody } from './validation';
 
 interface TestResult { name: string; passed: boolean; error?: string; }
 const results: TestResult[] = [];
@@ -79,10 +79,18 @@ async function runTests() {
     assertEqual(result.success, false, 'should fail');
   });
 
+  await test('createJobSchema: accepts simulations at the 1000-game maximum', () => {
+    const result = parseBody(createJobSchema, {
+      deckIds: ['a', 'b', 'c', 'd'],
+      simulations: 1000,
+    });
+    assertEqual(result.success, true, 'should pass');
+  });
+
   await test('createJobSchema: rejects simulations above maximum', () => {
     const result = parseBody(createJobSchema, {
       deckIds: ['a', 'b', 'c', 'd'],
-      simulations: 200,
+      simulations: 1001,
     });
     assertEqual(result.success, false, 'should fail');
   });
@@ -144,47 +152,13 @@ async function runTests() {
     assertEqual(result.success, true, 'should succeed');
   });
 
-  // ── updateJobSchema ─────────────────────────────────────────────────
-
-  await test('updateJobSchema: valid RUNNING status', () => {
-    const result = parseBody(updateJobSchema, {
-      status: 'RUNNING',
-      workerId: 'w1',
-      workerName: 'Worker 1',
-    });
-    assertEqual(result.success, true, 'should succeed');
-  });
-
-  await test('updateJobSchema: valid FAILED with error', () => {
-    const result = parseBody(updateJobSchema, {
-      status: 'FAILED',
-      errorMessage: 'Something went wrong',
-    });
-    assertEqual(result.success, true, 'should succeed');
-  });
-
-  await test('updateJobSchema: rejects invalid status', () => {
-    const result = parseBody(updateJobSchema, {
-      status: 'BOGUS',
-    });
-    assertEqual(result.success, false, 'should fail');
-  });
-
-  await test('updateJobSchema: valid COMPLETED with durations', () => {
-    const result = parseBody(updateJobSchema, {
-      status: 'COMPLETED',
-      dockerRunDurationsMs: [1000, 2000, 3000],
-    });
-    assertEqual(result.success, true, 'should succeed');
-  });
-
   // ── createPodRunSchema ──────────────────────────────────────────────
 
   await test('createPodRunSchema: valid input passes', () => {
     const result = parseBody(createPodRunSchema, {
       deckIds: ['a', 'b', 'c', 'd', 'e'],
-      jobIds: ['j1', 'j2', 'j3', 'j4', 'j5'],
       simulations: 8,
+      idempotencyKey: 'run-key',
     });
     assertEqual(result.success, true, 'should succeed');
   });
@@ -192,7 +166,6 @@ async function runTests() {
   await test('createPodRunSchema: rejects a single pod of 4 decks', () => {
     const result = parseBody(createPodRunSchema, {
       deckIds: ['a', 'b', 'c', 'd'],
-      jobIds: ['j1'],
       simulations: 8,
     });
     assertEqual(result.success, false, 'should fail');
@@ -201,16 +174,14 @@ async function runTests() {
   await test('createPodRunSchema: rejects more than 10 decks', () => {
     const result = parseBody(createPodRunSchema, {
       deckIds: Array.from({ length: 11 }, (_, i) => `d${i}`),
-      jobIds: ['j1'],
       simulations: 8,
     });
     assertEqual(result.success, false, 'should fail');
   });
 
-  await test('createPodRunSchema: rejects empty jobIds', () => {
+  await test('createPodRunSchema: rejects a repeated deck', () => {
     const result = parseBody(createPodRunSchema, {
-      deckIds: ['a', 'b', 'c', 'd', 'e'],
-      jobIds: [],
+      deckIds: ['a', 'b', 'c', 'd', 'a'],
       simulations: 8,
     });
     assertEqual(result.success, false, 'should fail');

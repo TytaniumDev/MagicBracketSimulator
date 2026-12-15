@@ -159,11 +159,29 @@ async function runTests() {
         await aggregateJobResults(jobId);
         const job = jobStore.getJob(jobId);
         assertEqual(job!.status, 'COMPLETED', 'job should be COMPLETED');
-        const metaPath = path.join(tempDir, jobId, 'meta.json');
-        assert(fs.existsSync(metaPath), 'meta.json should exist');
-        const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
-        assert(Array.isArray(meta.condensed), 'should have condensed');
-        assert(Array.isArray(meta.structured), 'should have structured');
+        const indexPath = path.join(tempDir, jobId, 'games.json');
+        assert(fs.existsSync(indexPath), 'games.json should exist');
+        const index = JSON.parse(fs.readFileSync(indexPath, 'utf-8'));
+        assertEqual(index.games.length, 4, 'one index entry per game');
+        assertEqual(job!.results?.gamesPlayed, 4, 'results count every game');
+        assertEqual(job!.gamesCompleted, 4, 'games completed comes from the logs');
+      } finally {
+        cleanup(jobId);
+      }
+    });
+
+    await test('a sim that played 1 of its 4 games → job counts the 1 game it has', async () => {
+      const jobId = createTestJob(1);
+      try {
+        jobStore.updateJobStatus(jobId, 'RUNNING');
+        jobStore.initializeSimulations(jobId, 1);
+        jobStore.updateSimulationStatus(jobId, 'sim_000', { state: 'COMPLETED' });
+        await uploadRawLogs(jobId, 1);
+        await aggregateJobResults(jobId);
+        const job = jobStore.getJob(jobId);
+        assertEqual(job!.status, 'COMPLETED', 'job still completes with the games it has');
+        assertEqual(job!.results?.gamesPlayed, 1, 'results count the 1 game');
+        assertEqual(job!.gamesCompleted, 1, 'games completed is 1, not 1 sim × 4');
       } finally {
         cleanup(jobId);
       }
@@ -180,8 +198,8 @@ async function runTests() {
         await aggregateJobResults(jobId);
         const job = jobStore.getJob(jobId);
         assertEqual(job!.status, 'CANCELLED', 'status should remain CANCELLED');
-        const metaPath = path.join(tempDir, jobId, 'meta.json');
-        assert(fs.existsSync(metaPath), 'meta.json should exist (logs ingested for CANCELLED job)');
+        const indexPath = path.join(tempDir, jobId, 'games.json');
+        assert(fs.existsSync(indexPath), 'games.json should exist (logs indexed for CANCELLED job)');
       } finally {
         cleanup(jobId);
       }
@@ -195,8 +213,8 @@ async function runTests() {
         jobStore.updateSimulationStatus(jobId, 'sim_000', { state: 'CANCELLED' });
         jobStore.updateJobStatus(jobId, 'CANCELLED');
         await aggregateJobResults(jobId);
-        const metaPath = path.join(tempDir, jobId, 'meta.json');
-        assert(!fs.existsSync(metaPath), 'meta.json should not exist when no raw logs');
+        const indexPath = path.join(tempDir, jobId, 'games.json');
+        assert(!fs.existsSync(indexPath), 'games.json should not exist when no raw logs');
       } finally {
         cleanup(jobId);
       }
@@ -231,8 +249,8 @@ async function runTests() {
         await aggregateJobResults(jobId);
         const job = jobStore.getJob(jobId);
         assertEqual(job!.status, 'COMPLETED', 'should be COMPLETED (partial)');
-        const metaPath = path.join(tempDir, jobId, 'meta.json');
-        assert(fs.existsSync(metaPath), 'meta.json should exist with partial logs');
+        const indexPath = path.join(tempDir, jobId, 'games.json');
+        assert(fs.existsSync(indexPath), 'games.json should exist with partial logs');
       } finally {
         cleanup(jobId);
       }

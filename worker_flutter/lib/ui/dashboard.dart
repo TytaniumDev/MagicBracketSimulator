@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
@@ -18,6 +19,7 @@ import '../offline/db/app_db.dart';
 import '../offline/local_job_screen.dart';
 import '../offline/offline_runner.dart';
 import '../sims/simulate_screen.dart';
+import '../telemetry.dart';
 import '../worker/worker_engine.dart';
 
 /// Single dashboard window for the worker.
@@ -38,12 +40,12 @@ class Dashboard extends StatefulWidget {
 
 class _DashboardState extends State<Dashboard> {
   late int _capacity;
+  late bool _autoCapacity;
+  late bool _keepAwake;
   late final ApiClient _api;
   late final DeckRepo _deckRepo;
   late final AppDb _localDb;
   late final OfflineRunner _localRunner;
-
-
 
   /// Set by `_startCloud`/`_startLocal` before they return so the
   /// follow-up `onJobCreated` callback knows which detail screen to
@@ -106,6 +108,8 @@ class _DashboardState extends State<Dashboard> {
   void initState() {
     super.initState();
     _capacity = widget.config.maxCapacity;
+    _autoCapacity = widget.config.autoCapacity;
+    _keepAwake = widget.config.keepAwake;
     // Single ApiClient (and its underlying http.Client) for the
     // dashboard's lifetime — allocating per-submission leaks socket
     // resources in a long-running tray app.
@@ -228,7 +232,10 @@ class _DashboardState extends State<Dashboard> {
                     child: Tooltip(
                       message: 'View on GitHub',
                       child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
                         decoration: BoxDecoration(
                           color: const Color(0xFF1F2937),
                           borderRadius: BorderRadius.circular(12),
@@ -237,7 +244,11 @@ class _DashboardState extends State<Dashboard> {
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            const Icon(Icons.code, size: 12, color: Color(0xFF60A5FA)),
+                            const Icon(
+                              Icons.code,
+                              size: 12,
+                              color: Color(0xFF60A5FA),
+                            ),
                             const SizedBox(width: 6),
                             Text(
                               _getVersionText(),
@@ -289,12 +300,30 @@ class _DashboardState extends State<Dashboard> {
                       ),
                       const SizedBox(height: 16),
                       _CapacityRow(
-                        current: _capacity,
+                        // In Auto mode the slider shows the engine's live
+                        // target while it runs.
+                        current: _autoCapacity && state.running
+                            ? state.capacity
+                            : _capacity,
+                        limit: widget.config.capacityLimit,
+                        auto: _autoCapacity,
                         onChanged: (v) => setState(() => _capacity = v),
                         onChangeEnd: (v) => widget.engine.setMaxCapacity(v),
+                        onAutoChanged: (on) {
+                          setState(() => _autoCapacity = on);
+                          widget.engine.setAutoCapacity(on);
+                        },
                       ),
                       const SizedBox(height: 8),
                       const _LaunchAtLoginRow(),
+                      const SizedBox(height: 8),
+                      _KeepAwakeRow(
+                        value: _keepAwake,
+                        onChanged: (on) {
+                          setState(() => _keepAwake = on);
+                          widget.engine.setKeepAwake(on);
+                        },
+                      ),
                       const SizedBox(height: 16),
                       Expanded(
                         child: _ActiveSimsList(active: state.activeSims),
@@ -368,16 +397,23 @@ class _StatusCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final sims = state.activeSims.length;
     final color = !state.running
         ? Colors.grey
-        : state.activeSims.isEmpty
+        : state.pausedForSleep
+        ? Colors.amber
+        : sims == 0
         ? Colors.green
         : Colors.blue;
     final label = !state.running
         ? 'Stopped'
-        : state.activeSims.isEmpty
+        : state.pausedForSleep
+        ? (sims == 0
+              ? 'Paused while the computer sleeps'
+              : 'Finishing $sims sim(s) before sleep')
+        : sims == 0
         ? 'Idle'
-        : 'Running ${state.activeSims.length} sim(s)';
+        : 'Running $sims sim(s)';
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
@@ -421,13 +457,24 @@ class _StatusCard extends StatelessWidget {
 class _CapacityRow extends StatelessWidget {
   const _CapacityRow({
     required this.current,
+    required this.limit,
+    required this.auto,
     required this.onChanged,
     required this.onChangeEnd,
+    required this.onAutoChanged,
   });
 
   final int current;
+
+  /// This machine's hardware limit ([WorkerConfig.capacityLimit]).
+  final int limit;
+
+  /// Auto mode is on: the engine moves [current] itself, so the slider is
+  /// read-only.
+  final bool auto;
   final ValueChanged<int> onChanged;
   final ValueChanged<int> onChangeEnd;
+  final ValueChanged<bool> onAutoChanged;
 
   @override
   Widget build(BuildContext context) {
@@ -444,14 +491,16 @@ class _CapacityRow extends StatelessWidget {
             style: TextStyle(color: Colors.white70),
           ),
           Expanded(
+            // A slider needs two stops, so a one-sim machine gets a
+            // disabled 1–2 slider showing 1.
             child: Slider(
-              value: current.toDouble(),
+              value: current.clamp(1, math.max(limit, 2)).toDouble(),
               min: 1,
-              max: 8,
-              divisions: 7,
+              max: math.max(limit, 2).toDouble(),
+              divisions: math.max(limit - 1, 1),
               label: '$current',
-              onChanged: (v) => onChanged(v.round()),
-              onChangeEnd: (v) => onChangeEnd(v.round()),
+              onChanged: editable ? (v) => onChanged(v.round()) : null,
+              onChangeEnd: editable ? (v) => onChangeEnd(v.round()) : null,
             ),
           ),
           SizedBox(
@@ -465,16 +514,33 @@ class _CapacityRow extends StatelessWidget {
               textAlign: TextAlign.right,
             ),
           ),
+          const SizedBox(width: 12),
+          Tooltip(
+            message:
+                'Adjust to CPU and free memory, up to $limit for this machine',
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Checkbox(
+                  value: auto,
+                  onChanged: (v) => onAutoChanged(v ?? false),
+                ),
+                const Text('Auto', style: TextStyle(color: Colors.white70)),
+              ],
+            ),
+          ),
         ],
       ),
     );
   }
+
+  bool get editable => !auto && limit > 1;
 }
 
 /// Toggle that flips the OS's "launch this app at login" registration.
-/// macOS writes a Login Items entry; Windows drops a .lnk shortcut in
-/// the user's Startup folder. Both are reversible — flipping back
-/// removes the entry.
+/// macOS writes a Login Items entry; Windows writes a registry Run key
+/// entry. Both are reversible — flipping back removes the entry. A
+/// login launch starts hidden in the tray (see `LaunchOrigin`).
 class _LaunchAtLoginRow extends StatefulWidget {
   const _LaunchAtLoginRow();
 
@@ -516,6 +582,12 @@ class _LaunchAtLoginRowState extends State<_LaunchAtLoginRow> {
       // actually went wrong; without it the user just sees the
       // switch silently flip back to its prior value.
       debugPrint('AutoStart toggle failed: $e\n$st');
+      await Telemetry.captureError(
+        e,
+        st,
+        category: TelemetryCategory.boot,
+        extra: {'phase': 'auto_start_toggle', 'enable': next},
+      );
       await _refresh();
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -545,6 +617,45 @@ class _LaunchAtLoginRowState extends State<_LaunchAtLoginRow> {
             )
           else
             Switch(value: _enabled!, onChanged: _busy ? null : _toggle),
+        ],
+      ),
+    );
+  }
+}
+
+/// Keep computer awake: on, the worker keeps taking sims while the user
+/// is away; off, it stops taking new ones once the computer would sleep.
+/// Either way the computer is held awake only while sims run.
+class _KeepAwakeRow extends StatelessWidget {
+  const _KeepAwakeRow({required this.value, required this.onChanged});
+
+  final bool value;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      decoration: BoxDecoration(
+        color: const Color(0xFF111827),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Row(
+        children: [
+          const Expanded(
+            child: Tooltip(
+              message:
+                  'On: keeps running sims while you are away. Off: takes '
+                  'no new sims once the computer would normally sleep. '
+                  'Either way the computer stays awake only while sims '
+                  'run, and the display can always sleep.',
+              child: Text(
+                'Keep computer awake',
+                style: TextStyle(color: Colors.white70),
+              ),
+            ),
+          ),
+          Checkbox(value: value, onChanged: (v) => onChanged(v ?? false)),
         ],
       ),
     );

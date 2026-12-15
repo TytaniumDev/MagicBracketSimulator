@@ -3,7 +3,7 @@
  *
  * Seeds jobs with their simulations and logs, a pod run,
  * ratings, card stats and a user deck, then runs the wipe to
- * completion and checks that only the precon is left. Runs in a temp
+ * completion (first keeping decks, then fully) and checks what is left. Runs in a temp
  * directory so it never touches the local dev database.
  *
  * Run with: npx tsx test/data-wipe.test.ts
@@ -17,7 +17,7 @@ import * as path from 'path';
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'data-wipe-test-'));
 const logsDir = path.join(tmpDir, 'logs-data');
 process.env.LOGS_DATA_DIR = logsDir;
-process.env.FORGE_ENGINE_PATH = path.join(tmpDir, 'forge-engine');
+process.env.SAVED_DECKS_DIR = path.join(tmpDir, 'decks');
 delete process.env.GOOGLE_CLOUD_PROJECT;
 process.chdir(tmpDir);
 
@@ -56,7 +56,7 @@ async function main() {
   const { getRatingStore } = await import('../lib/rating-store-factory');
   const { getCardStatsStore } = await import('../lib/card-stats-store-factory');
   const { saveDeck, listSavedDecks } = await import('../lib/saved-decks');
-  const { ingestLogs } = await import('../lib/log-store');
+  const { uploadSingleSimulationLog } = await import('../lib/log-store');
   const { wipeNextStep } = await import('../lib/data-wipe');
 
   const deck = { name: 'Test Deck', dck: '[Commander]\n1 Sol Ring\n' };
@@ -71,7 +71,7 @@ async function main() {
     await jobStore.initializeSimulations(job.id, 2);
     jobIds.push(job.id);
   }
-  await ingestLogs(jobIds[0], ['game log']);
+  await uploadSingleSimulationLog(jobIds[0], 'raw/game_001.txt', 'game log');
   await (await getPodRunStore()).createPodRun({
     deckIds: ['a', 'b', 'c', 'd'],
     deckNames: ['A', 'B', 'C', 'D'],
@@ -102,7 +102,7 @@ async function main() {
   const steps: { kind: string; deleted: number }[] = [];
   await test('wipe runs to completion in bounded steps', async () => {
     for (let i = 0; i < 20; i++) {
-      const step = await wipeNextStep();
+      const step = await wipeNextStep({ keepDecks: true });
       if (!step) return;
       steps.push(step);
     }
@@ -116,16 +116,21 @@ async function main() {
       { kind: 'podRuns', deleted: 1 },
       { kind: 'ratings', deleted: 4 },
       { kind: 'cardStats', deleted: 1 },
-      { kind: 'customDecks', deleted: 1 },
     ], 'steps');
   });
 
-  await test('everything but the precon is gone', () => {
+  await test('keepDecks deletes every run and its stats but keeps decks', () => {
     for (const table of ['jobs', 'simulations', 'pod_runs', 'pod_run_jobs', 'ratings', 'card_stats']) {
       assertEqual(count(table), 0, table);
     }
-    assertEqual(listSavedDecks().length, 0, 'saved decks');
     assertEqual(fs.existsSync(path.join(logsDir, jobIds[0])), false, 'job logs');
+    assertEqual(listSavedDecks().length, 1, 'saved decks');
+    assertEqual(count('precons'), 1, 'precons');
+  });
+
+  await test('a full wipe then deletes custom decks too', async () => {
+    assertEqual(await wipeNextStep(), { kind: 'customDecks', deleted: 1 }, 'step');
+    assertEqual(listSavedDecks().length, 0, 'saved decks');
     assertEqual(count('precons'), 1, 'precons');
   });
 
