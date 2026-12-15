@@ -249,6 +249,11 @@ no lifecycle rule: raw logs are kept forever.
      `pair_games` column), writes them back and sets the job's
      `appliedStats.ratings` (SQLite: `jobs.ratings_applied`), so re-running
      aggregation or `POST /api/admin/backfill-ratings` never double counts.
+     The same transaction copies each rated deck's `summary: { gamesPlayed,
+     wins, winRate }` onto its `decks/{deckId}` doc, so `GET /api/decks`
+     lists win stats without reading any stats docs (SQLite joins the
+     `ratings` rows in at read time). Deleting a job (`removeJob`) updates them
+     too, and a data wipe clears them.
      There is no per-game record in Firestore; per-game facts stay in the raw
      logs and `games.json`.
     - `processJobsForCardStats` (`api/lib/card-impact/service.ts`) — takes
