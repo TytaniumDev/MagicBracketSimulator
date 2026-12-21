@@ -18,6 +18,7 @@ import 'capacity_autopilot.dart';
 import 'coverage_requester.dart';
 import 'job_loader.dart';
 import 'log_uploader.dart';
+import 'network_failure_reporter.dart';
 import 'sim_api.dart';
 import 'sim_lease_keeper.dart';
 import 'sim_runner.dart';
@@ -153,6 +154,17 @@ class WorkerEngine {
     workerName: config.workerName,
   );
   late final LogUploader _logUploader = LogUploader(api: _api);
+
+  /// Keeps claims that fail because the computer is offline (as right
+  /// after it wakes) out of Sentry unless they keep failing.
+  late final NetworkFailureReporter _claimFailures = NetworkFailureReporter(
+    capture: (error, stack, extra) => Telemetry.captureError(
+      error,
+      stack,
+      category: TelemetryCategory.engineRuntime,
+      extra: {'phase': 'claim', ...extra},
+    ),
+  );
   late final JobLoader _jobLoader = JobLoader(
     api: _api,
     decksPath: config.decksPath,
@@ -397,17 +409,15 @@ class WorkerEngine {
       final ClaimResult result;
       try {
         result = await _simApi.claim();
+        _claimFailures.succeeded();
       } catch (e, st) {
         // A failed claim (offline, signed out, API down) must not escape
-        // as an unhandled async error; the next trigger retries.
+        // as an unhandled async error; the next trigger retries. Being
+        // offline for a moment is expected, so only a streak of network
+        // failures reaches Sentry; any other failure is reported at once.
         AppLog.event(TelemetryCategory.engineRuntime, 'claim failed: $e');
         _emit(currentState.copyWith(lastError: 'claim: $e'));
-        await Telemetry.captureError(
-          e,
-          st,
-          category: TelemetryCategory.engineRuntime,
-          extra: {'phase': 'claim'},
-        );
+        await _claimFailures.failed(e, st);
         return;
       }
       switch (result) {
